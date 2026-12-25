@@ -36,12 +36,12 @@ def animate_results(res: dict) -> None:
     solve_ms = res["solve_times_ms"]
     a_fric = cfg.mu * cfg.g
 
-    fig = plt.figure(figsize=(14, 8))
+    fig = plt.figure(figsize=(14, 8), layout="constrained")
     fig.canvas.manager.set_window_title("Stage 2: Kinematic Bicycle NMPC + Friction Circle")
-    gs = GridSpec(4, 2, width_ratios=[1.5, 1.0], figure=fig, hspace=0.38, wspace=0.30)
+    gs = GridSpec(6, 2, width_ratios=[1.7, 1.0], figure=fig)
 
-    # Left: 2D Track + Live Horizon
-    ax_map = fig.add_subplot(gs[:, 0])
+    # Top-left: 2D Track + Live Horizon
+    ax_map = fig.add_subplot(gs[0:3, 0])
     ax_map.plot(ref[:, 0], ref[:, 1], "--", color="gray", lw=1.5, label="Reference")
     (trail_line,) = ax_map.plot([], [], "-", color="#1f77b4", lw=2.0, label="Driven")
     (horizon_line,) = ax_map.plot([], [], "-o", color="#ff7f0e", lw=2.0, ms=3, label="MPC horizon")
@@ -53,22 +53,24 @@ def animate_results(res: dict) -> None:
     ax_map.set_xlim(ref[:, 0].min() - margin, ref[:, 0].max() + margin)
     ax_map.set_ylim(ref[:, 1].min() - margin, ref[:, 1].max() + margin)
     ax_map.set_aspect("equal", adjustable="box")
+    ax_map.set_anchor("N")
     ax_map.grid(True, alpha=0.3)
     ax_map.set_xlabel("x [m]")
     ax_map.set_ylabel("y [m]")
     ax_map.legend(loc="upper right")
     hud_text = ax_map.text(0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=9)
 
-    # Middle column: Speed, Steering Angle, Acceleration + Power Curve
-    ax_v = fig.add_subplot(gs[0, 1])
+    # Right column: Speed, Steering Angle, Acceleration + Power Curve
+    ax_v = fig.add_subplot(gs[0:2, 1])
     ax_v.plot(t, states[:-1, 3], color="#1f77b4", lw=1.5, label="v")
     ax_v.axhline(cfg.ref_speed, color="gray", ls="--", lw=1.0, label="v_ref")
     cursor_v = ax_v.axvline(0, color="red", lw=1.0)
     ax_v.set_ylabel("Speed [m/s]")
+    ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
     ax_v.legend(loc="lower right", fontsize=8)
 
-    ax_delta = fig.add_subplot(gs[1, 1], sharex=ax_v)
+    ax_delta = fig.add_subplot(gs[2:4, 1], sharex=ax_v)
     steer_deg = np.rad2deg(states[:-1, 4])
     max_steer_deg = np.rad2deg(cfg.max_steer)
     ax_delta.plot(t, steer_deg, color="#2ca02c", lw=1.5, label="delta")
@@ -76,9 +78,10 @@ def animate_results(res: dict) -> None:
     ax_delta.axhline(-max_steer_deg, color="red", ls=":", lw=1.0)
     cursor_delta = ax_delta.axvline(0, color="red", lw=1.0)
     ax_delta.set_ylabel("Steer [deg]")
+    ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
-    ax_a = fig.add_subplot(gs[2, 1], sharex=ax_v)
+    ax_a = fig.add_subplot(gs[4:6, 1], sharex=ax_v)
     power_cap = np.minimum(cfg.max_accel, cfg.power_to_mass / (states[:-1, 3] + 0.1))
     ax_a.plot(t, a_long, color="#d62728", lw=1.5, label="a_long")
     ax_a.plot(t, power_cap, color="purple", ls="--", lw=1.0, label="power limit")
@@ -89,8 +92,8 @@ def animate_results(res: dict) -> None:
     ax_a.grid(True, alpha=0.3)
     ax_a.legend(loc="lower right", fontsize=8)
 
-    # Live Kamm's Circle (G-G Diagram)
-    ax_gg = fig.add_subplot(gs[3, 1])
+    # Bottom-left (right-aligned): Live Kamm's Circle (G-G Diagram)
+    ax_gg = fig.add_subplot(gs[3:5, 0])
     fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
     ax_gg.add_patch(fric_circle)
     ax_gg.plot(a_lat, a_long, color="lightgray", lw=0.8, alpha=0.7)
@@ -103,6 +106,7 @@ def animate_results(res: dict) -> None:
     ax_gg.axhline(0, color="black", lw=0.6, alpha=0.4)
     ax_gg.axvline(0, color="black", lw=0.6, alpha=0.4)
     ax_gg.set_aspect("equal", adjustable="box")
+    ax_gg.set_anchor("NE")
     ax_gg.grid(True, alpha=0.3)
     ax_gg.set_title("Kamm's Circle (G-G)")
     ax_gg.set_xlabel("a_lat [m/s²]")
