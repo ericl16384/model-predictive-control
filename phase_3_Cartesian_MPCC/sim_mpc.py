@@ -39,16 +39,18 @@ class SimConfig:
     rect_b: float = 10.0                       # [m]
     rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
     corridor_half_width: float = 2.5           # [m] strict |e_c| <= corridor_half_width
+    wall_margin: float = 0.8                   # [m] buffer from each wall where cushion activates
 
     # MPCC cost weights
-    w_c: float = 0.01                          # contouring error weight
+    w_c: float = 0.5                           # contouring error weight; tiny tie-breaker (or 0.0 for pure wall-driven)
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
+    w_wall: float = 20.0                       # cubic wall cushion weight
     w_psi: float = 0.0                         # small heading alignment weight (can zero later)
     w_a: float = 0.05                          # longitudial acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
-    w_dv_theta: float = 0.0                    # virtual progress speed smoothness
+    w_dv_theta: float = 0.01                   # virtual progress speed smoothness
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
@@ -254,6 +256,12 @@ class KinematicMPCC:
             e_psi = 1.0 - (ca.cos(x_k[2]) * cos_phi + ca.sin(x_k[2]) * sin_phi)
             return e_c, e_l, e_psi
 
+        def wall_cushion(e_c):
+            safe_limit = cfg.corridor_half_width - cfg.wall_margin
+            pen_left = ca.fmax(0.0, e_c - safe_limit)
+            pen_right = ca.fmax(0.0, -e_c - safe_limit)
+            return cfg.w_wall * (pen_left**3 + pen_right**3)
+
         cost = 0
         for k in range(self.N):
             e_c_k, e_l_k, e_psi_k = contouring_terms(self.X[:, k], self.Theta[k])
@@ -275,6 +283,7 @@ class KinematicMPCC:
                 + cfg.w_dv_theta * ((v_theta_k - vt_prev) ** 2)
                 + cfg.w_slack_lin * self.S[k]
                 + cfg.w_slack_quad * (self.S[k] ** 2)
+                + wall_cushion(e_c_k)
             )
 
             # Strict corridor constraint for predicted states (k >= 1 keeps fixed x0 feasible)
@@ -293,7 +302,7 @@ class KinematicMPCC:
         # Terminal stage (k = N)
         e_c_N, e_l_N, e_psi_N = contouring_terms(self.X[:, self.N], self.Theta[self.N])
         cost += (
-            2.0 * (cfg.w_c * (e_c_N**2) + cfg.w_l * (e_l_N**2) + cfg.w_psi * e_psi_N)
+            2.0 * (cfg.w_c * (e_c_N**2) + cfg.w_l * (e_l_N**2) + cfg.w_psi * e_psi_N + wall_cushion(e_c_N))
             + cfg.w_slack_lin * self.S[self.N]
             + cfg.w_slack_quad * (self.S[self.N] ** 2)
         )
