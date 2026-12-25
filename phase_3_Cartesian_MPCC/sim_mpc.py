@@ -3,7 +3,7 @@ Stage 3: Cartesian MPCC (Model Predictive Contouring Control) with:
   - Smooth periodic CasADi cubic B-spline reference parameterized by arc length (theta)
   - 5-state plant [px, py, psi, v, delta]; virtual progress (theta, v_theta) inside solver
   - Contouring error (e_c), lag error (e_l), progress reward (-w_prog * v_theta)
-  - Strict corridor constraint (|e_c| <= corridor_half_width)
+  - Strict footprint-offset corridor + speed-dependent cubic wall cushion
   - Kamm's circle (with slack), motor power curve, and smooth accel / v_theta rates
 """
 
@@ -38,21 +38,29 @@ class SimConfig:
     rect_a: float = 40.0                       # [m]
     rect_b: float = 10.0                       # [m]
     rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
-    corridor_half_width: float = 2.5           # [m] strict |e_c| <= corridor_half_width
-    wall_margin: float = 0.8                   # [m] buffer from each wall where cushion activates
+    corridor_half_width: float = 2.5           # [m] real wall half-width (drawn in visualize.py)
+    car_half_width: float = 0.8                # [m] physical vehicle half-width (matches visualize.py width=1.6)
+    wall_hard_pad: float = 0.15                # [m] mandatory hard clearance beyond vehicle body
+    # TODO: Calibrate placeholders once sensor noise & actuation latency are modeled in sim
+    wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
+    wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
 
     # MPCC cost weights
-    w_c: float = 0.5                           # contouring error weight; tiny tie-breaker (or 0.0 for pure wall-driven)
+    w_c: float = 0.05                          # contouring error weight; tiny tie-breaker (wall-driven line)
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
-    w_wall: float = 20.0                       # cubic wall cushion weight
+    w_wall: float = 40.0                       # normalized speed-dependent cubic wall cushion weight
     w_psi: float = 0.0                         # small heading alignment weight (can zero later)
-    w_a: float = 0.05                          # longitudial acceleration weight
+    w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
     w_dv_theta: float = 0.01                   # virtual progress speed smoothness
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
+
+    @property
+    def effective_corridor_half_width(self) -> float:
+        return self.corridor_half_width - self.car_half_width - self.wall_hard_pad
 
 
 def build_rk4_integrator(wheelbase: float, dt: float) -> ca.Function:
@@ -238,6 +246,7 @@ class KinematicMPCC:
         self.P_v_theta_prev = self.opti.parameter(1)
 
         a_fric_sq = (cfg.mu * cfg.g) ** 2
+        w_eff = cfg.effective_corridor_half_width
 
         def contouring_terms(x_k, theta_k):
             xr = spline.x_fn(theta_k)
@@ -256,10 +265,11 @@ class KinematicMPCC:
             e_psi = 1.0 - (ca.cos(x_k[2]) * cos_phi + ca.sin(x_k[2]) * sin_phi)
             return e_c, e_l, e_psi
 
-        def wall_cushion(e_c):
-            safe_limit = cfg.corridor_half_width - cfg.wall_margin
-            pen_left = ca.fmax(0.0, e_c - safe_limit)
-            pen_right = ca.fmax(0.0, -e_c - safe_limit)
+        def wall_cushion(e_c, v):
+            d_margin = cfg.wall_margin_base + cfg.wall_margin_tau * v
+            safe_limit = w_eff - d_margin
+            pen_left = ca.fmax(0.0, e_c - safe_limit) / d_margin
+            pen_right = ca.fmax(0.0, -e_c - safe_limit) / d_margin
             return cfg.w_wall * (pen_left**3 + pen_right**3)
 
         cost = 0
@@ -283,14 +293,12 @@ class KinematicMPCC:
                 + cfg.w_dv_theta * ((v_theta_k - vt_prev) ** 2)
                 + cfg.w_slack_lin * self.S[k]
                 + cfg.w_slack_quad * (self.S[k] ** 2)
-                + wall_cushion(e_c_k)
+                + wall_cushion(e_c_k, self.X[3, k])
             )
 
-            # Strict corridor constraint for predicted states (k >= 1 keeps fixed x0 feasible)
+            # Strict footprint-offset corridor constraint (k >= 1 keeps fixed x0 feasible)
             if k >= 1:
-                self.opti.subject_to(
-                    self.opti.bounded(-cfg.corridor_half_width, e_c_k, cfg.corridor_half_width)
-                )
+                self.opti.subject_to(self.opti.bounded(-w_eff, e_c_k, w_eff))
 
             # Kamm's circle: a_long^2 + a_lat^2 <= (mu * g)^2 + slack
             a_lat_k = (self.X[3, k] ** 2) * ca.tan(self.X[4, k]) / cfg.wheelbase
@@ -302,13 +310,16 @@ class KinematicMPCC:
         # Terminal stage (k = N)
         e_c_N, e_l_N, e_psi_N = contouring_terms(self.X[:, self.N], self.Theta[self.N])
         cost += (
-            2.0 * (cfg.w_c * (e_c_N**2) + cfg.w_l * (e_l_N**2) + cfg.w_psi * e_psi_N + wall_cushion(e_c_N))
+            2.0 * (
+                cfg.w_c * (e_c_N**2)
+                + cfg.w_l * (e_l_N**2)
+                + cfg.w_psi * e_psi_N
+                + wall_cushion(e_c_N, self.X[3, self.N])
+            )
             + cfg.w_slack_lin * self.S[self.N]
             + cfg.w_slack_quad * (self.S[self.N] ** 2)
         )
-        self.opti.subject_to(
-            self.opti.bounded(-cfg.corridor_half_width, e_c_N, cfg.corridor_half_width)
-        )
+        self.opti.subject_to(self.opti.bounded(-w_eff, e_c_N, w_eff))
         a_lat_N = (self.X[3, self.N] ** 2) * ca.tan(self.X[4, self.N]) / cfg.wheelbase
         self.opti.subject_to(a_lat_N**2 <= a_fric_sq + self.S[self.N])
 
@@ -414,13 +425,19 @@ def run_simulation(cfg: SimConfig | None = None) -> dict:
     if cfg is None:
         cfg = SimConfig()
 
+    print(
+        f"[Note] Using placeholder wall-cushion noise/latency params "
+        f"(wall_margin_base={cfg.wall_margin_base:.2f} m, wall_margin_tau={cfg.wall_margin_tau:.2f} s) - "
+        f"update once sensor noise and actuation latency are measured in simulation."
+    )
+
     waypoints = generate_rectangle(cfg)
     pad_fwd = cfg.horizon * cfg.dt * cfg.max_speed + 20.0
     spline = ReferenceSpline(waypoints, pad_fwd=pad_fwd)
     mpc = KinematicMPCC(cfg, spline)
     plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
 
-    # Initial 5-state plant: [px, py, psi, v, delta] (0.8 m lateral offset inside corridor)
+    # Initial 5-state plant: [px, py, psi, v, delta] (0.8 m lateral offset inside effective corridor)
     x0_ref, y0_ref, _, _, phi0_ref = spline.eval_point(0.0)
     state = np.array([x0_ref, y0_ref - 0.8, phi0_ref, 1.0, 0.0])
     a_prev = 0.0
@@ -500,7 +517,10 @@ if __name__ == "__main__":
     laps = results["progress"][-1] / results["track_length"]
     print(f"Stage 3 MPCC complete ({len(results['time'])} steps).")
     print(f"Distance / Laps:  {results['progress'][-1]:.1f} m ({laps:.2f} laps)")
-    print(f"Max |e_c|:        {np.max(np.abs(results['e_c'])):.3f} / {cfg.corridor_half_width:.2f} m")
+    print(
+        f"Max |e_c|:        {np.max(np.abs(results['e_c'])):.3f} / "
+        f"{cfg.effective_corridor_half_width:.2f} m (eff) | {cfg.corridor_half_width:.2f} m (wall)"
+    )
     print(f"Max speed:        {np.max(results['states'][:, 3]):.2f} m/s")
     print(f"Peak |a_total|:   {np.max(a_tot):.2f} / {cfg.mu * cfg.g:.2f} m/s^2 (mu*g)")
     print(f"Mean solve time:  {np.mean(results['solve_times_ms']):.2f} ms")
