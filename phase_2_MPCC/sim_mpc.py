@@ -16,7 +16,7 @@ class SimConfig:
     # Vehicle & physics parameters
     wheelbase: float = 2.5                 # [m]
     max_steer: float = np.deg2rad(35.0)    # [rad]
-    max_steer_rate: float = np.deg2rad(60.0)  # [rad/s]
+    max_steer_rate: float = np.deg2rad(500.0)  # [rad/s]     # I set this really high because it makes it easier for me to look at
     max_accel: float = 4.5                 # [m/s^2] low-speed torque limit
     max_brake: float = -6.0                # [m/s^2]
     power_to_mass: float = 22.0            # [W/kg] = P_max / m (caps high-speed accel)
@@ -30,10 +30,15 @@ class SimConfig:
     horizon: int = 25                      # [steps] (2.5 s lookahead to brake for turns)
     sim_duration: float = 25.0             # [s]
 
-    # Reference path parameters (figure-8)
     ref_speed: float = 9.5                 # [m/s] target speed (intentionally above corner limit)
+
+    # Reference path parameters (figure-8)
     fig8_a: float = 12.0                   # [m]
     fig8_b: float = 6.0                    # [m]
+
+    # Reference path parameters (rectangle)
+    rect_a: float = 40.0                   # [m]
+    rect_b: float = 10.0                    # [m]
 
     # Cost weights
     w_pos: float = 15.0
@@ -71,7 +76,13 @@ def build_rk4_integrator(wheelbase: float, dt: float) -> ca.Function:
 
 
 def generate_figure8(cfg: SimConfig, n_points: int = 800) -> tuple[np.ndarray, float]:
-    """Generates an arc-length-uniform figure-8 reference path: [x, y, psi, v_ref]."""
+    """
+    Generates an arc-length-uniform figure-8 reference path.
+    Returns:
+        ref_path: array of shape (n_points, 4) with columns [x, y, psi, v_ref]
+        ds: uniform arc-length spacing [m]
+    """
+    # Dense initial sampling to compute accurate arc length
     t_dense = np.linspace(0.0, 2.0 * np.pi, 5000, endpoint=False)
     x_dense = cfg.fig8_a * np.sin(t_dense)
     y_dense = cfg.fig8_b * np.sin(2.0 * t_dense)
@@ -81,18 +92,55 @@ def generate_figure8(cfg: SimConfig, n_points: int = 800) -> tuple[np.ndarray, f
     s_cum = np.concatenate(([0.0], np.cumsum(np.hypot(dx, dy))))
     total_len = s_cum[-1]
 
+    # Resample uniformly by arc length
     s_uniform = np.linspace(0.0, total_len, n_points, endpoint=False)
     ds = total_len / n_points
 
     x_u = np.interp(s_uniform, s_cum, np.append(x_dense, x_dense[0]))
     y_u = np.interp(s_uniform, s_cum, np.append(y_dense, y_dense[0]))
 
+    # Compute tangent heading via central differences (periodic)
     dx_u = np.roll(x_u, -1) - np.roll(x_u, 1)
     dy_u = np.roll(y_u, -1) - np.roll(y_u, 1)
     psi_u = np.arctan2(dy_u, dx_u)
     v_u = np.full(n_points, cfg.ref_speed)
 
-    return np.column_stack([x_u, y_u, psi_u, v_u]), ds
+    ref_path = np.column_stack([x_u, y_u, psi_u, v_u])
+    return ref_path, ds
+
+def generate_rectangle(cfg: SimConfig, n_points: int = 800) -> tuple[np.ndarray, float]:
+    """
+    Generates an arc-length-uniform rectangular reference path centered at the origin.
+    Returns:
+        ref_path: array of shape (n_points, 4) with columns [x, y, psi, v_ref]
+        ds: uniform arc-length spacing [m]
+    """
+    a, b = cfg.rect_a, cfg.rect_b
+
+    # Define the 4 corners (counter-clockwise, centered at origin)
+    x_corners = np.array([-a / 2.0,  a / 2.0,  a / 2.0, -a / 2.0])
+    y_corners = np.array([-b / 2.0, -b / 2.0,  b / 2.0,  b / 2.0])
+
+    dx = np.diff(np.append(x_corners, x_corners[0]))
+    dy = np.diff(np.append(y_corners, y_corners[0]))
+    s_cum = np.concatenate(([0.0], np.cumsum(np.hypot(dx, dy))))
+    total_len = s_cum[-1]
+
+    # Resample uniformly by arc length
+    s_uniform = np.linspace(0.0, total_len, n_points, endpoint=False)
+    ds = total_len / n_points
+
+    x_u = np.interp(s_uniform, s_cum, np.append(x_corners, x_corners[0]))
+    y_u = np.interp(s_uniform, s_cum, np.append(y_corners, y_corners[0]))
+
+    # Compute tangent heading via central differences (periodic)
+    dx_u = np.roll(x_u, -1) - np.roll(x_u, 1)
+    dy_u = np.roll(y_u, -1) - np.roll(y_u, 1)
+    psi_u = np.arctan2(dy_u, dx_u)
+    v_u = np.full(n_points, cfg.ref_speed)
+
+    ref_path = np.column_stack([x_u, y_u, psi_u, v_u])
+    return ref_path, ds
 
 
 class KinematicMPC:
@@ -243,7 +291,7 @@ def run_simulation(cfg: SimConfig | None = None) -> dict:
     if cfg is None:
         cfg = SimConfig()
 
-    ref_path, ds = generate_figure8(cfg)
+    ref_path, ds = generate_rectangle(cfg)
     mpc = KinematicMPC(cfg)
     plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
 

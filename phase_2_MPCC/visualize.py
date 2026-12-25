@@ -38,7 +38,7 @@ def animate_results(res: dict) -> None:
 
     fig = plt.figure(figsize=(14, 8))
     fig.canvas.manager.set_window_title("Stage 2: Kinematic Bicycle NMPC + Friction Circle")
-    gs = GridSpec(3, 3, width_ratios=[1.5, 1.0, 0.9], figure=fig, hspace=0.38, wspace=0.30)
+    gs = GridSpec(4, 2, width_ratios=[1.5, 1.0], figure=fig, hspace=0.38, wspace=0.30)
 
     # Left: 2D Track + Live Horizon
     ax_map = fig.add_subplot(gs[:, 0])
@@ -89,8 +89,8 @@ def animate_results(res: dict) -> None:
     ax_a.grid(True, alpha=0.3)
     ax_a.legend(loc="lower right", fontsize=8)
 
-    # Right column: Live Kamm's Circle (G-G Diagram)
-    ax_gg = fig.add_subplot(gs[:, 2])
+    # Live Kamm's Circle (G-G Diagram)
+    ax_gg = fig.add_subplot(gs[3, 1])
     fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
     ax_gg.add_patch(fric_circle)
     ax_gg.plot(a_lat, a_long, color="lightgray", lw=0.8, alpha=0.7)
