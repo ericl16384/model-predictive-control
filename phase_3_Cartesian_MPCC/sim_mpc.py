@@ -41,14 +41,14 @@ class SimConfig:
     corridor_half_width: float = 2.5           # [m] strict |e_c| <= corridor_half_width
 
     # MPCC cost weights
-    w_c: float = 5.0                           # contouring error weight
+    w_c: float = 0.01                          # contouring error weight
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
-    w_psi: float = 2.0                         # small heading alignment weight (can zero later)
-    w_a: float = 0.05
-    w_delta_dot: float = 2.0
+    w_psi: float = 0.0                         # small heading alignment weight (can zero later)
+    w_a: float = 0.05                          # longitudial acceleration weight
+    w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
-    w_dv_theta: float = 0.5                    # virtual progress speed smoothness
+    w_dv_theta: float = 0.0                    # virtual progress speed smoothness
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
