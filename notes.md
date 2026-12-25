@@ -38,6 +38,7 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 
 ##### Staged Roadmap
 1. **Core NMPC:** Kinematic bicycle tracking a fixed path (e.g., figure-8) in CasADi/IPOPT with angle and accel bounds.
-2. **Racing & Physics:** Switch to Frenet/MPCC; add friction circle, power curve, and steering rate constraints.
-3. **Blind Exploration:** Add 2D raycasting (limited FOV), mark unseen space as obstacles, enforce terminal braking constraint.
-4. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF, actuation latency, and port solver to `acados`.
+2. **Racing & Physics:** Switch to MPCC; add friction circle, power curve, and steering rate constraints.
+3. **Cartesian MPCC:** *maximize progress $\theta$ along the pathfinder's spline, subject to Kamm's circle, the power curve, and the terminal braking constraint for unseen space.*
+4. **Blind Exploration:** Add 2D raycasting (limited FOV), mark unseen space as obstacles, enforce terminal braking constraint.
+5. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF, actuation latency, and port solver to `acados`.
