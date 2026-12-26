@@ -29,7 +29,7 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 - **Steering Rate Limit:** Promote steering angle $\delta$ to a **state** and steering rate $\dot{\delta}$ to a **control input**. Bound $|\dot{\delta}| \le \dot{\delta}_{\max}$ and penalize $\dot{\delta}^2$ (plus $\Delta a^2$ and $\Delta v_\theta^2$) for smooth commands.
 - **Path Formulation (Cartesian MPCC, No Frenet):** Stay in Cartesian $(x, y, \psi)$ coordinates rather than Frenet frames to avoid curvature singularities and support general pathfinders (A*, Hybrid A*, RRT*) and reversing.
   - **Dynamic Parameterized B-Spline (Stage 4):** Upgrade from Stage 3's static `ca.interpolant` to a uniform cubic B-spline evaluated directly from $M$ control points passed as `opti.parameter(2, M)` (zero solver rebuilds, `acados`-ready). Maximize progress via $-w_{\text{prog}} v_\theta$ and lock $\theta$ via heavy lag error $e_l$ and minimal contouring error $e_c$.
-  - **Planning & Reversing:** Run 2D Grid A* on an obstacle-inflated occupancy grid (0.25 m/cell) at **2 Hz + immediate invalidation interrupts** with **path hysteresis** to prevent jitter. Split backtracking cusps into separate forward and reverse spline segments (`[-v_rev, 0]`) to back out of dead ends. *(Future upgrade: Hybrid A* for kinematically exact paths, 3-point turns, and tight recovery maneuvers.)*
+  - **Planning & Reversing:** Run 2D Grid A* on an obstacle-inflated occupancy grid (0.25 m/cell) at **2 Hz + immediate invalidation interrupts** with **path hysteresis** to prevent jitter. Split backtracking cusps into separate forward and reverse spline segments (`[-v_rev, 0]`) to back out of dead ends.
 - **Lateral & Collision Safety (SFCs + Speed-Dependent Cushion + 2-Circle Footprint):**
   - **Safe Flight Corridors (Stage 4):** Enforce per-knot linear half-spaces $A_k \mathbf{p}_k \le \mathbf{b}_k$ passed as fixed-size `opti.parameter` arrays `(K_max, 2)` and `(K_max,)` (unused faces padded with $0 \cdot p_x + 0 \cdot p_y \le 1$). Start with axis-aligned inflated boxes (`K_max = 4`) behind a swappable interface in `planner.py` *(future upgrade: path-aligned oriented boxes or 6–8 face convex polygons with zero solver changes)*.
   - **Dynamic Soft Cushion:** Avoid heavy centerline tracking so centering in narrow corridors is emergent. Feed per-face clearance $d_i = b_i - \mathbf{a}_i^T \mathbf{p}_k$ into a $C^2$-smooth normalized cubic penalty inside a speed-dependent buffer $d_{\text{margin}}(v) = d_0 + \tau_{\text{lat}} v$ (calibrate $d_0$ and $\tau_{\text{lat}}$ once sensor noise and actuation latency are modeled).
@@ -41,6 +41,9 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
   - **Solver Failsafe:** Never command `opti.debug.value`. On IPOPT failure, execute shifted controls from the last valid plan for 1–2 steps, then trigger emergency braking until recovery or full stop.
 - **State Estimation (Stage 5):** Use **EKF or UKF** (not linear KF) for nonlinear vehicle kinematics when fusing ICP/LiDAR SLAM with onboard sensors.
 
+#### Remaining Decisions
+frontier/goal-selection policy for path planning
+
 #### Tech Stack
 - **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50–100 Hz real-time execution.
 - **Simulation:** Custom modular `numpy`/`matplotlib` stack (`world.py`, `planner.py`, `mpc.py`, `sim.py`, `visualize.py`) -> graduate to **F1TENTH Gym** (2D LiDAR + realistic dynamics + ROS 2 bridge).
@@ -49,5 +52,9 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking a fixed path in CasADi/IPOPT with steering and acceleration bounds.
 2. **Physics & Limits *(Done)*:** Promoted `delta` to state; added steering rate limits, Kamm's circle (with feasibility slack), and motor power curve.
 3. **Cartesian MPCC *(Done)*:** Removed fixed target speed; embedded a smooth periodic cubic B-spline in CasADi to maximize progress `theta` subject to Kamm's circle, the power curve, a strict footprint-offset corridor, and a speed-dependent normalized cubic wall cushion.
-4. **Blind Exploration *(Next)*:** Branching road network with dead ends, 360° spinning LiDAR (25 m range), 0.25 m occupancy grid (unseen = occupied), 2D A* with hysteresis + cusp-splitting reverse mode, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`), delay-adjusted Anti-ICS braking envelope + emergency-brake failsafe, split across 5 modular files. *(Deferred Stage 4 polish: 2-circle collision footprint and frontier/goal-selection policy.)*
-5. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF/UKF, and actuation latency (calibrating `d_0` and `tau_lat`); port solver to `acados`.
+4. **Anti-ICS**: Delay-adjusted Anti-ICS braking envelope + emergency-brake failsafe. Verify the result using 2-circle collision footprint.
+5. **LiDAR**: Build a map from LiDAR data as the car drives. Make sure that we differentiate between safe areas, blocked areas, and unknown areas.
+6. **A\*:** Branching road network with dead ends, 2D A* with hysteresis, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`).
+7. **Hybrid A\* and/or RRT\***: kinematically exact paths, 3-point turns, and tight recovery maneuvers.
+8. **Reverse mode option**: cusp-splitting reverse mode
+9. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF/UKF, and actuation latency (calibrating `d_0` and `tau_lat`); port solver to `acados`.
