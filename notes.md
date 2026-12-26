@@ -52,7 +52,7 @@ frontier/goal-selection policy for path planning
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking a fixed path in CasADi/IPOPT with steering and acceleration bounds.
 2. **Physics & Limits *(Done)*:** Promoted `delta` to state; added steering rate limits, Kamm's circle (with feasibility slack), and motor power curve.
 3. **Cartesian MPCC *(Done)*:** Removed fixed target speed; embedded a smooth periodic cubic B-spline in CasADi to maximize progress `theta` subject to Kamm's circle, the power curve, a strict footprint-offset corridor, and a speed-dependent normalized cubic wall cushion.
-4. **Anti-ICS**: Delay-adjusted Anti-ICS braking envelope + emergency-brake failsafe. Verify the result using 2-circle collision footprint.
+4. **Anti-ICS**: Delay-adjusted Anti-ICS braking envelope + emergency-brake failsafe. Verify the result using 2-circle collision footprint. Create another map type to test this behavior.
 5. **LiDAR**: Build a map from LiDAR data as the car drives. Make sure that we differentiate between safe areas, blocked areas, and unknown areas.
 6. **A\*:** Branching road network with dead ends, 2D A* with hysteresis, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`).
 7. **Hybrid A\* and/or RRT\***: kinematically exact paths, 3-point turns, and tight recovery maneuvers.
