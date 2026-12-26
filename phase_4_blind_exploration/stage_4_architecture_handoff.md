@@ -26,14 +26,14 @@ Builds directly on Stage 3 (Cartesian MPCC in CasADi/IPOPT with 5-state plant `[
 - **Initial Geometry:** Axis-aligned inflated boxes (`K_max = 4` initially) grown from the occupancy grid. Designed behind a clean swappable interface in `planner.py` so `mpc.py` requires zero changes when upgrading corridor geometry.
 - **Wall Cushion Integration:** Per-face clearance $d_i = b_i - \mathbf{a}_i^T \mathbf{p}_k$ feeds directly into the existing Stage 3 speed-dependent normalized cubic wall cushion.
 
-### 4. Anti-ICS Longitudinal Safety Envelope & Failsafes (Module 3)
+### 4. Anti-ICS Longitudinal Safety Envelope & Failsafes (Module 4)
 - **Terminal Braking Constraint:**
   $$v_N \cdot t_{\text{delay}} + \frac{v_N^2}{2 \, a_{\text{brake,safe}}} \le d_{\text{visible}}$$
   where $d_{\text{visible}} = \theta_{\text{frontier}} - \theta_N$ is the remaining known-free arc length along the spline and $t_{\text{delay}}$ accounts for fallback latency.
 - **Braking Budget:** Baseline $a_{\text{brake,safe}} = 0.7 \cdot |a_{\text{brake,max}}|$ to preserve cornering grip on Kamm's circle.
 - **Infeasibility Failsafe:** Remove `opti.debug.value` control fallback. On IPOPT failure, execute shifted controls from the last valid plan for 1–2 steps, then trigger emergency braking until recovery or full stop.
 
-### 5. Pathfinder & Dead-End Reversing (Module 4)
+### 5. Pathfinder & Dead-End Reversing (Module 5)
 - **Pathfinder:** Standard 2D Grid A* on an obstacle-inflated occupancy grid (behind a clean swappable interface).
 - **Dead-End / Reversing Policy:** Detect backtracking cusps, split forward and reverse spline segments at cusps, switch MPCC speed bounds to `[-v_rev, 0]`, and back out to the last intersection before resuming forward drive.
 
