@@ -31,22 +31,27 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
   - **Dynamic Parameterized B-Spline:** Use a uniform cubic B-spline evaluated directly from $M$ control points passed as `opti.parameter(2, M)` (rather than a static `ca.interpolant`) for zero solver rebuilds and `acados` readiness. Maximize progress via $-w_{\text{prog}} v_\theta$ and lock $\theta$ via heavy lag error $e_l$ and minimal contouring error $e_c$.
   - **Planning & Reversing:** Run 2D Grid A* on an obstacle-inflated occupancy grid (0.25 m/cell) at **2 Hz + immediate invalidation interrupts** with **path hysteresis** to prevent jitter. Split backtracking cusps into separate forward and reverse spline segments (`[-v_rev, 0]`) to back out of dead ends.
 - **Lateral & Collision Safety (SFCs + Speed-Dependent Cushion + 3-Circle Footprint):**
-  - **Safe Flight Corridors:** Enforce per-knot linear half-spaces $A_k \mathbf{p}_k \le \mathbf{b}_k$ passed as fixed-size `opti.parameter` arrays `(K_max, 2)` and `(K_max,)` (unused faces padded with $0 \cdot p_x + 0 \cdot p_y \le 1$). Start with axis-aligned inflated boxes (`K_max = 4`) behind a swappable interface in `planner.py` *(future upgrade: path-aligned oriented boxes or 6–8 face convex polygons with zero solver changes)*.
+  - **Safe Flight Corridors:** Enforce per-knot linear half-spaces $A_k \mathbf{p}_k \le \mathbf{b}_k$ passed as fixed-size `opti.parameter` arrays `(K_max, 2)` and `(K_max,)` (unused faces padded with $0 \cdot p_x + 0 \cdot p_y \le 1$). Start with axis-aligned inflated boxes (`K_max = 4`) behind a swappable interface in `planner.py` *(future upgrade: path-aligned oriented boxes or 6--8 face convex polygons with zero solver changes)*.
   - **Dynamic Soft Cushion:** Avoid heavy centerline tracking so centering in narrow corridors is emergent. Feed per-face clearance $d_i = b_i - \mathbf{a}_i^T \mathbf{p}_k$ into a $C^2$-smooth normalized cubic penalty inside a speed-dependent buffer $d_{\text{margin}}(v) = d_0 + \tau_{\text{lat}} v$ (calibrate $d_0$ and $\tau_{\text{lat}}$ once sensor noise and actuation latency are modeled).
   - **Hard Clearance (3-Circle Footprint):** Enclose the full $3.2\text{ m} \times 1.6\text{ m}$ vehicle body with **3 evenly spaced circles** along the chassis centerline ($r \approx 0.96\text{ m}$, `wall_hard_pad = 0.05 m`), enforced inside the MPC and verified in `sim.py` / `visualize.py`.
     - *Project Limitation:* Circumscribing the rectangular chassis with 3 circles still inflates the effective lateral half-width along the car's flat flanks by $\sim 0.16\text{ m}$ per side ($0.96\text{ m}$ vs. $0.80\text{ m}$ physical half-width), slightly reducing usable space in tight corridors.
 - **Longitudinal Safety Envelope (Anti-ICS) & Visibility:**
   - **Geometric Line-of-Sight Frontier (Stage 4, pre-LiDAR):** Cast sightlines from the car's current $(x, y)$ against the corridor walls up to max sensor range $R_{\text{vis}}$, setting $\theta_{\text{frontier}}$ to the furthest unobstructed spline point.
-  - **Terminal Braking Constraint:** Treating unknown space as occupied is insufficient alone. Enforce a delay-adjusted terminal braking envelope at horizon end $N$, softened with a heavy exact-penalty slack $s_{\text{ics}} \ge 0$ to avoid nuisance solver infeasibility:
+  - **Terminal Braking Constraint:** Treating unknown space as occupied is insufficient alone. Enforce a delay-adjusted terminal braking envelope at horizon end $N$, softened with a heavy exact-penalty slack $s_{\text{ics}} \ge 0$:
     $$v_N \cdot t_{\text{delay}} + \frac{v_N^2}{2 \, a_{\text{brake,safe}}} \le d_{\text{visible}} + s_{\text{ics}}$$
     where $t_{\text{delay}} = N_{\text{failsafe}} \cdot \Delta t$ (e.g., $2 \times 0.1\text{ s} = 0.2\text{ s}$), $d_{\text{visible}} = \theta_{\text{frontier}} - \theta_N$ is the remaining known-free spline arc length, and $a_{\text{brake,safe}} = 0.7 \cdot |a_{\text{brake,max}}|$ as a baseline.
   - **Active Perception / Visibility Gradient (Future Upgrade, Stage 5+):** Pass a local visibility gradient $\nabla_{x,y} \theta_{\text{frontier}}$ into the solver ($\theta_{\text{frontier}}(\mathbf{p}_N) \approx \theta_{\text{frontier},0} + \nabla\theta_{\text{frontier}} \cdot (\mathbf{p}_N - \mathbf{p}_0)$) so the MPC is naturally incentivized to swing wider on corner entry to see further around blind bends with LiDAR.
-- **Solver Failsafe & Emergency Braking Ladder:**
-  - Never command `opti.debug.value`.
+- **Unified Always-Feasible Solver & Exact-Penalty Guarantee:**
+  - **Single Solver Architecture:** Use one unified `KinematicMPCC` solver on every tick—no separate emergency solver. Keep **physical and actuator constraints hard** (dynamics, initial state, state/control box bounds, motor power curve) so the solver can never cheat physics, while **softening all environmental and safety constraints** (3-circle corridor walls via $s_{\text{wall},k} \ge 0$, Anti-ICS via $s_{\text{ics}} \ge 0$, Kamm's circle via $S_k \ge 0$) so the NLP is mathematically guaranteed to be structurally feasible from any valid state.
+  - **Smooth Crash Mitigation:** Penalize wall penetration with an exact L1 term plus a smooth kinetic-energy / impulse term:
+    $$J_{\text{col}} = \sum_{k=1}^{N} \Big( w_{\text{wall,lin}} \, s_{\text{wall},k} + w_{\text{imp}} \, s_{\text{wall},k} \, v_k^2 \Big)$$
+    Whenever a collision-free path exists, the exact L1 penalty drives $s_{\text{wall},k} = 0$ identically; if an ICS is ever entered, $s_{\text{wall},k} > 0$ smoothly minimizes impact kinetic energy ($v_k^2$) and penetration depth within the same solve.
+  - **Implementation Note — Exact-Penalty Weight Guarantee (Enforce in Code & Architecture):** Whenever designing, adding, or tuning cost weights, we must **always** preserve the exact-penalty condition $w_{\text{lin}} > \|\lambda^*\|_\infty$ so the solver can never "buy" a wall scrape or Anti-ICS violation for extra progress reward. Because cumulative progress reward scales linearly with horizon length $N$ ($J_{\text{prog,max}} = N \cdot w_{\text{prog}} \cdot v_{\max}$), **never hardcode fixed linear slack weights**. Always compute them dynamically as derived properties in `SimConfig` (e.g., `w_wall_lin = wall_slack_margin * N * w_prog * max_speed` and `w_ics_lin = ics_slack_margin * N * w_prog * max_speed`, with a moderate safety multiplier such as $5\times$ to preserve numerical conditioning in IPOPT/`acados`).
+- **Numerical Failsafe Ladder:**
+  - Never command `opti.debug.value`. Because the unified solver is structurally always-feasible, this ladder acts purely as a safety net for numerical failures or solver timeouts:
   - **Tick $n$:** Nominal MPCC succeeds.
   - **Tick $n+1$ (first failure):** Execute shifted control from tick $n$'s valid plan.
-  - **Tick $n+2$ (second failure):** Apply Kamm-limited maximum safe braking while tracking the existing valid path's steering.
-  - **Tick $n+3+$ (emergency mode):** Plan minimum-impulse crash-mitigation braking trajectory; if that solver also fails, continue Kamm-limited braking while tracking the last valid path. Retry nominal recovery on every tick.
+  - **Tick $n+2+$ (subsequent failures):** Apply Kamm-limited maximum safe braking while tracking the last valid path's steering. Retry nominal `mpc.solve()` on every tick for immediate recovery.
 - **State Estimation & Traction Loss (Future Upgrade, Stage 9):**
   - Use **EKF or UKF** (not linear KF) for nonlinear vehicle kinematics when fusing ICP/LiDAR SLAM with onboard sensors.
   - **Traction-Loss Event Handling:** Detect tire slip via persistent EKF/UKF yaw-rate residuals vs. kinematic $(v/L)\tan\delta$, dynamically drop the solver's $\mu$ estimate toward kinetic friction $\mu_k < \mu_s$, and prioritize yaw stabilization/counter-steering (plus lateral-grip unloading if $|a_{\text{lat}}|$ saturates Kamm's circle).
@@ -55,18 +60,17 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 - **TODO:** Thoroughly test the emergency braking and steering failsafe ladder (including forced solver failure / sudden occlusion scenarios).
 - **TODO:** Implement fallback steering tracking on a **position/arc-length distance basis** along the last valid planned path (e.g., spatial lookahead / arc-length projection), *not* by raw time-step indexing—since braking slows the car down relative to the original time-indexed plan.
 - **Remaining Decisions:**
-  - Unified single-solver (exact-penalty crash mitigation) vs. separate emergency minimum-impulse solver.
   - Frontier/goal-selection policy for path planning (Stage 6).
 
 #### Tech Stack
-- **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50–100 Hz real-time execution.
-- **Simulation:** Custom modular `numpy`/`matplotlib` stack with strict dependency order `config.py` -> `mpc.py` -> `sim.py` -> `visualize.py` (extending with `world.py`, `planner.py` in Stages 5–6) -> graduate to **F1TENTH Gym** (2D LiDAR + realistic dynamics + ROS 2 bridge).
+- **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50--100 Hz real-time execution.
+- **Simulation:** Custom modular `numpy`/`matplotlib` stack with strict dependency order `config.py` -> `mpc.py` -> `sim.py` -> `visualize.py` (extending with `world.py`, `planner.py` in Stages 5--6) -> graduate to **F1TENTH Gym** (2D LiDAR + realistic dynamics + ROS 2 bridge).
 
 #### Staged Roadmap
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking a fixed path in CasADi/IPOPT with steering and acceleration bounds.
 2. **Physics & Limits *(Done)*:** Promoted `delta` to state; added steering rate limits, Kamm's circle (with feasibility slack), and motor power curve.
 3. **Cartesian MPCC *(Done)*:** Removed fixed target speed; embedded a smooth periodic cubic B-spline in CasADi to maximize progress `theta` subject to Kamm's circle, the power curve, a strict footprint-offset corridor, and a speed-dependent normalized cubic wall cushion.
-4. **Anti-ICS *(In Progress)*:** Delay-adjusted Anti-ICS braking envelope (with heavy slack and geometric LOS frontier), 3-circle collision footprint enforced in MPC and verified in sim, emergency-brake failsafe ladder, plus blind-corner loop and dead-end test maps.
+4. **Anti-ICS *(Ready to Implement)*:** Unified always-feasible solver with horizon-scaled exact-penalty slacks, delay-adjusted Anti-ICS braking envelope (geometric LOS frontier), 3-circle collision footprint enforced in MPC and verified in sim, numerical failsafe ladder, plus blind-corner loop and dead-end test maps.
 5. **LiDAR:** Build a map from LiDAR data as the car drives. Make sure that we differentiate between safe areas, blocked areas, and unknown areas.
 6. **A\*:** Branching road network with dead ends, 2D A* with hysteresis, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`).
 7. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, and tight recovery maneuvers.
