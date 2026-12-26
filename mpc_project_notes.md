@@ -61,6 +61,11 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 - **TODO:** Implement fallback steering tracking on a **position/arc-length distance basis** along the last valid planned path (e.g., spatial lookahead / arc-length projection), *not* by raw time-step indexing—since braking slows the car down relative to the original time-indexed plan.
 - **Remaining Decisions:**
   - Frontier/goal-selection policy for path planning (Stage 6).
+  - What is the mathematical proof that eliminates the possibility of an ICS when using d_visible, assuming accurate kinematics?
+  - How can we weight the varied time step optimization to get efficient pathing while also looking far ahead?
+- **Unreviewed Idea:**
+  - Varied time steps, possibly allowing further lookahead by using less compute on open sections. Make the cost function independent of the individual time step sizes. This will allow us to vary the time step sizes without conflicting with the kinematic optimization. Make the individual time steps a solution variable and implement a tiebreaker cost that prefers smoothness of the time steps. To verify that the independence between the kinematic solution and the time step size, implement a tiny cost to varying from a fixed time step size. In that case, the time steps should remain essentially equal to that fixed value. Important: the maximum time horizon must be soft limited using a slack weight such that the other slack weights can be scaled accordingly.
+
 
 #### Tech Stack
 - **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50--100 Hz real-time execution.
