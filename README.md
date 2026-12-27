@@ -6,12 +6,6 @@ Build an autonomous driving stack capable of exploring and racing through unknow
 
 Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusing vehicle sensors with ICP-based SLAM via Kalman filtering), the vehicle must map its surroundings online and plan physically feasible, time-optimal trajectories with Model Predictive Contouring Control (MPCC). Because the road ahead is initially unmapped, the controller cannot blindly commit to racing speeds into blind corners; it must continuously guarantee a collision-free stopping path within confirmed free space while actively favoring lines that reveal more of the track ahead. Once a route is mapped, the same unified stack transitions seamlessly from safe exploration to friction-limited racing—developed in simulation with a direct path to real-time hardware.
 
-## Simplifications, constraints, for easier problem
-
-- The map is known *(lifted in Stage 5 via live 2D LiDAR + log-odds occupancy grid)*
-- The current vehicle state (position, velocity, heading, etc.) is known *(lifted in Stage 12 via EKF/UKF + ICP)*
-- The vehicle dynamics are known and true
-
 ---
 
 ## Architecture & Implementation Notes
