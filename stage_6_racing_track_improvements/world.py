@@ -135,7 +135,7 @@ def generate_dead_end(cfg: SimConfig, n_points: int = 500) -> dict:
     }
 
 
-def generate_wide_circuit(n_points: int = 1600) -> dict:
+def generate_wide_circuit(n_points: int = 1600, add_obstacles: bool = False) -> dict:
     """
     Stage 6 wide circuit (~15 m nominal width = 3x blind_loop):
     - Long ~130 m bottom straightaway with car starting 1/3 down (~43 m) to hit top speed (15 m/s).
@@ -207,12 +207,15 @@ def generate_wide_circuit(n_points: int = 1600) -> dict:
 
     # Circular obstacles [cx, cy, radius] placed in wide sections (off-center so Stage 6
     # centerline-bounded MPCC can still navigate cleanly, while ready for Stage 8 D* Lite)
-    obstacles = np.array([
-        [98.0, 4.2, 1.8],    # Bottom straightaway, left of centerline
-        [124.0, 20.0, 2.0],  # Return straight after hairpin, left side
-        [52.0, 77.5, 2.2],   # Top straightaway, outer (right) side
-        [4.0, 38.0, 1.8],    # West straightaway, inner (left) side
-    ], dtype=np.float64)
+    if add_obstacles:
+        obstacles = np.array([
+            [98.0, 4.2, 1.8],    # Bottom straightaway, left of centerline
+            [124.0, 20.0, 2.0],  # Return straight after hairpin, left side
+            [52.0, 77.5, 2.2],   # Top straightaway, outer (right) side
+            [4.0, 38.0, 1.8],    # West straightaway, inner (left) side
+        ], dtype=np.float64)
+    else:
+        obstacles = np.array([], dtype=np.float64)
 
     return {
         "waypoints": arr,
