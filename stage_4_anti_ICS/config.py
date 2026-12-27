@@ -56,7 +56,7 @@ class SimConfig:
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
     w_wall: float = 40.0                       # normalized speed-dependent cubic wall cushion weight
-    w_psi: float = 0.0                         # small heading alignment weight (can zero later)
+    w_psi: float = 0.05                        # small heading alignment weight (can zero later)
     w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
