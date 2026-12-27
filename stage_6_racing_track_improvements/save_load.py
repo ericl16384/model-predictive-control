@@ -54,7 +54,7 @@ def save_checkpoint(
     n_completed: int,
     resume_state: dict,
 ) -> None:
-    """Atomically saves simulation logs (including per-step LiDAR scans & obstacles) to `.npz`."""
+    """Atomically saves simulation logs (including per-step LiDAR scans & compute timings) to `.npz`."""
     path = Path(filepath)
     if path.suffix != ".npz":
         path = path.with_suffix(".npz")
@@ -62,10 +62,6 @@ def save_checkpoint(
     tmp_path = path.with_name(path.name + ".tmp")
 
     ws = resume_state.get("mpc_warm_start") or {}
-    obstacles = track.get("obstacles")
-    if obstacles is None or len(obstacles) == 0:
-        obstacles = np.zeros((0, 3), dtype=np.float64)
-
     payload = {
         "cfg_json": np.array(config_to_json(cfg)),
         "n_completed": np.array(n_completed, dtype=np.int64),
@@ -74,7 +70,7 @@ def save_checkpoint(
         "track_center": track["center"],
         "track_left": track["left"],
         "track_right": track["right"],
-        "track_obstacles": np.asarray(obstacles, dtype=np.float64).reshape(-1, 3),
+        "track_obstacles": _encode_opt(track.get("obstacles")),
         # Completed time-series logs
         "states": logs["states"][: n_completed + 1],
         "controls": logs["controls"][:n_completed],
@@ -87,6 +83,9 @@ def save_checkpoint(
         "predictions": logs["predictions"][:n_completed],
         "a_lat": logs["a_lat"][:n_completed],
         "solve_times_ms": logs["solve_times_ms"][:n_completed],
+        "lidar_times_ms": logs["lidar_times_ms"][:n_completed],
+        "grid_times_ms": logs["grid_times_ms"][:n_completed],
+        "other_times_ms": logs["other_times_ms"][:n_completed],
         "theta_frontier": logs["theta_frontier"][:n_completed],
         "frontier_xy": logs["frontier_xy"][:n_completed],
         "d_visible": logs["d_visible"][:n_completed],
@@ -134,17 +133,13 @@ def load_checkpoint(filepath: str | Path) -> dict:
         cfg = config_from_json(str(d["cfg_json"].item()))
         n_completed = int(d["n_completed"].item())
         periodic = bool(d["periodic"].item())
-        obstacles = (
-            np.array(d["track_obstacles"], dtype=np.float64).reshape(-1, 3)
-            if "track_obstacles" in d
-            else np.zeros((0, 3), dtype=np.float64)
-        )
+        obstacles = _decode_opt(d["track_obstacles"]) if "track_obstacles" in d else None
         track = {
             "center": np.array(d["track_center"]),
             "left": np.array(d["track_left"]),
             "right": np.array(d["track_right"]),
-            "obstacles": obstacles,
             "periodic": periodic,
+            "obstacles": obstacles if obstacles is not None else np.empty((0, 3), dtype=np.float64),
         }
         logs = {
             "states": np.array(d["states"]),
@@ -158,6 +153,9 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "predictions": np.array(d["predictions"]),
             "a_lat": np.array(d["a_lat"]),
             "solve_times_ms": np.array(d["solve_times_ms"]),
+            "lidar_times_ms": np.array(d["lidar_times_ms"]) if "lidar_times_ms" in d else np.zeros(n_completed),
+            "grid_times_ms": np.array(d["grid_times_ms"]) if "grid_times_ms" in d else np.zeros(n_completed),
+            "other_times_ms": np.array(d["other_times_ms"]) if "other_times_ms" in d else np.zeros(n_completed),
             "theta_frontier": np.array(d["theta_frontier"]),
             "frontier_xy": np.array(d["frontier_xy"]),
             "d_visible": np.array(d["d_visible"]),
@@ -207,7 +205,9 @@ class LiveSimBuffer:
 
     _STEP_FIELDS = (
         "controls", "v_theta", "theta", "progress", "ref_proj", "e_c", "e_l",
-        "predictions", "a_lat", "solve_times_ms", "theta_frontier", "frontier_xy",
+        "predictions", "a_lat",
+        "solve_times_ms", "lidar_times_ms", "grid_times_ms", "other_times_ms",
+        "theta_frontier", "frontier_xy",
         "d_visible", "min_clearance", "collisions", "s_wall_max", "s_ics",
         "failsafe_mode", "converged",
         "lidar_origins", "lidar_angles", "lidar_ranges", "lidar_hits",
@@ -242,6 +242,9 @@ class LiveSimBuffer:
         self.predictions = np.zeros((n_steps, 5, cfg.horizon + 1))
         self.a_lat = np.zeros(n_steps)
         self.solve_times_ms = np.zeros(n_steps)
+        self.lidar_times_ms = np.zeros(n_steps)
+        self.grid_times_ms = np.zeros(n_steps)
+        self.other_times_ms = np.zeros(n_steps)
         self.theta_frontier = np.zeros(n_steps)
         self.frontier_xy = np.zeros((n_steps, 2))
         self.d_visible = np.zeros(n_steps)
@@ -252,6 +255,7 @@ class LiveSimBuffer:
         self.failsafe_mode = np.zeros(n_steps, dtype=int)
         self.converged = np.zeros(n_steps, dtype=bool)
 
+        # Stage 5+ LiDAR & mapping logs
         self.lidar_origins = np.zeros((n_steps, 2), dtype=np.float64)
         self.lidar_angles = np.zeros((n_steps, cfg.lidar_n_rays), dtype=np.float32)
         self.lidar_ranges = np.zeros((n_steps, cfg.lidar_n_rays), dtype=np.float32)
@@ -270,7 +274,8 @@ class LiveSimBuffer:
         with self.lock:
             self.states[: n_completed + 1] = logs["states"][: n_completed + 1]
             for name in self._STEP_FIELDS:
-                getattr(self, name)[:n_completed] = logs[name][:n_completed]
+                if name in logs:
+                    getattr(self, name)[:n_completed] = logs[name][:n_completed]
             self.n_completed = n_completed
 
     def record_step(self, k: int, next_state: np.ndarray, **fields_k) -> None:
