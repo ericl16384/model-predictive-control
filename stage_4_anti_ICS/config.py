@@ -1,5 +1,5 @@
 """
-Configuration parameters for Stage 3 Cartesian MPCC simulation.
+Configuration parameters for Stage 4 Anti-ICS, 3-Circle Footprint & Unified MPCC simulation.
 """
 
 from dataclasses import dataclass
@@ -8,7 +8,10 @@ import numpy as np
 
 @dataclass
 class SimConfig:
-    # Vehicle & physics parameters (kept identical to Stage 2)
+    # Track selection: "blind_loop", "dead_end", "rectangle", "figure8"
+    track_type: str = "blind_loop"
+
+    # Vehicle & physics parameters
     wheelbase: float = 2.5                     # [m]
     max_steer: float = np.deg2rad(35.0)        # [rad]
     max_steer_rate: float = np.deg2rad(500.0)  # [rad/s]
@@ -32,11 +35,21 @@ class SimConfig:
     rect_b: float = 10.0                       # [m]
     rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
     corridor_half_width: float = 2.5           # [m] real wall half-width (drawn in visualize.py)
-    car_half_width: float = 0.8                # [m] physical vehicle half-width (matches visualize.py width=1.6)
-    wall_hard_pad: float = 0.15                # [m] mandatory hard clearance beyond vehicle body
+
+    # 3-circle footprint enclosing 3.2 m x 1.6 m body (x in [-0.4, 2.8] from rear axle)
+    circle_offsets: tuple[float, ...] = (0.1333, 1.2, 2.2667)  # [m] along chassis centerline
+    circle_radius: float = 0.962               # [m] circumscribes each 1.067 m x 1.6 m third
+    wall_hard_pad: float = 0.05                # [m] mandatory hard clearance beyond 3-circle footprint
+
     # TODO: Calibrate placeholders once sensor noise & actuation latency are modeled in sim
     wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
+
+    # Stage 4: Visibility, Anti-ICS & Failsafe parameters
+    vis_range: float = 25.0                    # [m] max geometric line-of-sight range (R_vis)
+    max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
+    a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
+    force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
 
     # MPCC cost weights
     w_c: float = 0.05                          # contouring error weight; tiny tie-breaker (wall-driven line)
@@ -51,6 +64,32 @@ class SimConfig:
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
+    # Stage 4: Exact-penalty safety slack multipliers (never hardcode linear slack weights)
+    wall_slack_margin: float = 5.0             # [-] multiplier over max cumulative progress reward
+    ics_slack_margin: float = 5.0              # [-] multiplier over max cumulative progress reward
+    w_imp: float = 50.0                        # impact kinetic energy penalty (s_wall * v^2)
+
     @property
     def effective_corridor_half_width(self) -> float:
-        return self.corridor_half_width - self.car_half_width - self.wall_hard_pad
+        return self.corridor_half_width - self.circle_radius - self.wall_hard_pad
+
+    @property
+    def front_reach(self) -> float:
+        """Distance from rear axle to the frontmost padded 3-circle boundary."""
+        return max(self.circle_offsets) + self.circle_radius + self.wall_hard_pad
+
+    @property
+    def t_delay(self) -> float:
+        return self.max_failsafe_steps * self.dt
+
+    @property
+    def a_brake_safe(self) -> float:
+        return self.a_brake_safe_ratio * abs(self.max_brake)
+
+    @property
+    def w_wall_lin(self) -> float:
+        return self.wall_slack_margin * self.horizon * self.w_prog * self.max_speed
+
+    @property
+    def w_ics_lin(self) -> float:
+        return self.ics_slack_margin * self.horizon * self.w_prog * self.max_speed

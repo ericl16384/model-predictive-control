@@ -1,5 +1,5 @@
 """
-Stage 3 Visualization: 2D Track + Strict Corridor + Live MPCC Horizon & Projection,
+Stage 4 Visualization: 2D Track + 3-Circle Footprint + Live LOS Frontier & MPCC Horizon,
 Telemetry (v vs v_theta, steer, accel + power curve), and Live Kamm's Circle (G-G).
 Depends on `config.py` and `sim.py`.
 """
@@ -11,7 +11,9 @@ from matplotlib.patches import Circle, Polygon
 from matplotlib.gridspec import GridSpec
 
 from config import SimConfig
-from sim import run_simulation
+from sim import get_car_circles, run_simulation
+
+FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "EBRAKE"}
 
 
 def car_polygon_points(x: float, y: float, psi: float, length: float = 3.2, width: float = 1.6) -> np.ndarray:
@@ -31,36 +33,58 @@ def animate_results(res: dict) -> None:
     t = res["time"]
     track = res["track"]
     center, left_wall, right_wall = track["center"], track["left"], track["right"]
+    periodic = res["periodic"]
     track_len = res["track_length"]
     states = res["states"]
     controls = res["controls"]
     v_theta = res["v_theta"]
     progress = res["progress"]
     ref_proj = res["ref_proj"]
-    e_c = res["e_c"]
-    e_l = res["e_l"]
     preds = res["predictions"]
     a_lat = res["a_lat"]
     a_long = controls[:, 0]
     solve_ms = res["solve_times_ms"]
+    frontier_xy = res["frontier_xy"]
+    d_visible = res["d_visible"]
+    min_clearance = res["min_clearance"]
+    failsafe_mode = res["failsafe_mode"]
     a_fric = cfg.mu * cfg.g
 
     fig = plt.figure(figsize=(14, 8), layout="constrained")
-    fig.canvas.manager.set_window_title("Stage 3: Cartesian MPCC + Strict Corridor & Friction Circle")
+    fig.canvas.manager.set_window_title(f"Stage 4: Anti-ICS MPCC + 3-Circle Footprint ({cfg.track_type})")
     gs = GridSpec(6, 2, width_ratios=[1.7, 1.0], figure=fig)
 
-    # Top-left: 2D Track + Corridor + Live Horizon + Projection
+    # Top-left: 2D Track + Corridor + 3-Circle Footprint + Live LOS Frontier & Horizon
     ax_map = fig.add_subplot(gs[0:3, 0])
     ax_map.plot(center[:, 0], center[:, 1], "--", color="gray", lw=1.2, label="Centerline")
     ax_map.plot(left_wall[:, 0], left_wall[:, 1], "-", color="#d62728", lw=1.2, alpha=0.75, label="Corridor")
     ax_map.plot(right_wall[:, 0], right_wall[:, 1], "-", color="#d62728", lw=1.2, alpha=0.75)
+    if not periodic:
+        ax_map.plot(
+            [left_wall[-1, 0], right_wall[-1, 0]],
+            [left_wall[-1, 1], right_wall[-1, 1]],
+            "-", color="#d62728", lw=2.2,
+        )
+
     (trail_line,) = ax_map.plot([], [], "-", color="#1f77b4", lw=2.0, label="Driven")
     (horizon_line,) = ax_map.plot([], [], "-o", color="#ff7f0e", lw=2.0, ms=3, label="MPCC horizon")
-    (proj_link,) = ax_map.plot([], [], ":", color="magenta", lw=1.2)
-    (proj_dot,) = ax_map.plot([], [], "o", color="magenta", ms=5, zorder=6, label="Spline proj")
+    (los_line,) = ax_map.plot([], [], "-.", color="#17becf", lw=1.6, alpha=0.9, label="LOS sightline")
+    (frontier_dot,) = ax_map.plot([], [], "*", color="#e377c2", mec="black", mew=0.6, ms=10, zorder=7, label="LOS frontier")
+    (proj_link,) = ax_map.plot([], [], ":", color="magenta", lw=1.0)
+    (proj_dot,) = ax_map.plot([], [], "o", color="magenta", ms=4, zorder=6)
 
     car_patch = Polygon(car_polygon_points(*states[0, :3]), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=5)
     ax_map.add_patch(car_patch)
+
+    init_circles = get_car_circles(*states[0, :3], cfg)
+    circle_patches = []
+    for idx, (cx, cy) in enumerate(init_circles):
+        cp = Circle(
+            (cx, cy), cfg.circle_radius, fc="none", ec="#17becf", lw=1.2, ls="--", zorder=6,
+            label="3-circle footprint" if idx == 0 else None,
+        )
+        ax_map.add_patch(cp)
+        circle_patches.append(cp)
 
     all_walls = np.vstack([left_wall, right_wall])
     margin = 3.5
@@ -71,8 +95,8 @@ def animate_results(res: dict) -> None:
     ax_map.grid(True, alpha=0.3)
     ax_map.set_xlabel("x [m]")
     ax_map.set_ylabel("y [m]")
-    ax_map.legend(loc="upper right", fontsize=8, ncol=2)
-    hud_text = ax_map.text(0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=8.5)
+    ax_map.legend(loc="upper right", fontsize=7.5, ncol=2)
+    hud_text = ax_map.text(0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=8.2)
 
     # Right column: Speed (v vs v_theta), Steering Angle, Acceleration + Power Curve
     ax_v = fig.add_subplot(gs[0:2, 1])
@@ -106,7 +130,7 @@ def animate_results(res: dict) -> None:
     ax_a.grid(True, alpha=0.3)
     ax_a.legend(loc="lower right", fontsize=8)
 
-    # Bottom-left (right-aligned): Live Kamm's Circle (G-G Diagram)
+    # Bottom-left: Live Kamm's Circle (G-G Diagram)
     ax_gg = fig.add_subplot(gs[3:5, 0])
     fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
     ax_gg.add_patch(fric_circle)
@@ -130,9 +154,16 @@ def animate_results(res: dict) -> None:
     def update(frame: int):
         x, y, psi, v, _ = states[frame]
         xr, yr = ref_proj[frame]
+        fx, fy = frontier_xy[frame]
+
         car_patch.set_xy(car_polygon_points(x, y, psi))
+        for cp, (cx, cy) in zip(circle_patches, get_car_circles(x, y, psi, cfg)):
+            cp.center = (cx, cy)
+
         trail_line.set_data(states[: frame + 1, 0], states[: frame + 1, 1])
         horizon_line.set_data(preds[frame, 0, :], preds[frame, 1, :])
+        los_line.set_data([x, fx], [y, fy])
+        frontier_dot.set_data([fx], [fy])
         proj_dot.set_data([xr], [yr])
         proj_link.set_data([x, xr], [y, yr])
 
@@ -146,14 +177,19 @@ def animate_results(res: dict) -> None:
         gg_dot.set_data([a_lat[frame]], [a_long[frame]])
 
         a_tot = np.hypot(a_long[frame], a_lat[frame])
-        laps = progress[frame] / track_len
+        fs_label = FAILSAFE_LABELS[int(failsafe_mode[frame])]
+        dist_str = (
+            f"dist = {progress[frame]:5.1f} m (lap {progress[frame] / track_len:.2f})"
+            if periodic
+            else f"dist = {progress[frame]:4.1f}/{track_len:.1f} m"
+        )
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | dist = {progress[frame]:5.1f} m (lap {laps:.2f})\n"
-            f"|a| = {a_tot:4.2f}/{a_fric:.2f} | e_c = {e_c[frame]:+5.2f} m | e_l = {e_l[frame]:+5.2f} m | solve = {solve_ms[frame]:4.1f} ms"
+            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | LOS = {d_visible[frame]:4.1f}/{cfg.vis_range:.0f} m\n"
+            f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | mode = {fs_label} | solve = {solve_ms[frame]:4.1f} ms"
         )
         return (
-            car_patch, trail_line, horizon_line, proj_dot, proj_link,
-            cursor_v, cursor_delta, cursor_a, gg_trail, gg_dot, hud_text,
+            car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
+            proj_dot, proj_link, cursor_v, cursor_delta, cursor_a, gg_trail, gg_dot, hud_text,
         )
 
     anim = FuncAnimation(fig, update, frames=len(t), interval=int(cfg.dt * 1000), blit=False, repeat=True)
@@ -162,14 +198,15 @@ def animate_results(res: dict) -> None:
 
 
 if __name__ == "__main__":
-    print("Running Stage 3 Cartesian MPCC simulation...")
+    print("Running Stage 4 Anti-ICS MPCC simulation...")
     results = run_simulation()
     cfg = results["cfg"]
     a_tot = np.hypot(results["controls"][:, 0], results["a_lat"])
     laps = results["progress"][-1] / results["track_length"]
+    n_col = int(np.sum(results["collisions"]))
     print(
-        f"Done. Dist: {results['progress'][-1]:.1f} m ({laps:.2f} laps) | "
-        f"Max |e_c|: {np.max(np.abs(results['e_c'])):.3f}/{cfg.corridor_half_width:.2f} m | "
+        f"Done ({cfg.track_type}). Dist: {results['progress'][-1]:.1f} m ({laps:.2f} laps) | "
+        f"Min 3-circle clr: {np.min(results['min_clearance']):+.3f} m (col={n_col}) | "
         f"Peak |a|: {np.max(a_tot):.2f}/{cfg.mu * cfg.g:.2f} m/s^2 | "
         f"Mean solve: {np.mean(results['solve_times_ms']):.2f} ms"
     )
