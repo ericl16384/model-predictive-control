@@ -25,9 +25,9 @@ class SimConfig:
     min_speed: float = 0.0                     # [m/s]
 
     # MPC parameters
-    dt: float = 0.1                            # [s]
-    horizon: int = 25                          # [steps] (2.5 s lookahead)
-    sim_duration: float = 35.0                 # [s]
+    dt: float = 0.2                            # [s]
+    horizon: int = 25                          # [steps]
+    sim_duration: float = 120.0                # [s]
 
     # Reference path & corridor parameters
     fig8_a: float = 12.0                       # [m]
@@ -75,11 +75,11 @@ class SimConfig:
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
     w_wall: float = 40.0                       # normalized speed-dependent cubic wall cushion weight
-    w_psi: float = 0.05                        # small heading alignment weight (can zero later)
+    w_psi: float = 0.01                        # small heading alignment weight (can zero later)
     w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
-    w_dv_theta: float = 0.01                   # virtual progress speed smoothness
+    w_dv_theta: float = 0.005                  # virtual progress speed smoothness
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
