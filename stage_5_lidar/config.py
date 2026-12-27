@@ -1,5 +1,5 @@
 """
-Configuration parameters for Stage 4 Anti-ICS, 3-Circle Footprint & Unified MPCC simulation.
+Configuration parameters for Stage 5 LiDAR Log-Odds Occupancy Grid & Unified MPCC simulation.
 """
 
 from dataclasses import dataclass
@@ -45,11 +45,29 @@ class SimConfig:
     wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
 
-    # Stage 4: Visibility, Anti-ICS & Failsafe parameters
-    vis_range: float = 25.0                    # [m] max geometric line-of-sight range (R_vis)
+    # Stage 4: Anti-ICS & Failsafe parameters
+    vis_range: float = 25.0                    # [m] nominal sensor range reference
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
+
+    # Stage 5: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
+    lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
+    lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
+    lidar_range: float = 25.0                  # [m] max LiDAR range
+    lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
+    lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
+    lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)
+
+    # Stage 5: Raw (uninflated) log-odds occupancy grid parameters (static world, clamped)
+    grid_res: float = 0.25                     # [m/cell]
+    grid_pad: float = 4.0                      # [m] padding around track bounding box
+    log_odds_occ: float = 0.85                 # [log-odds] hit update (p ~ 0.70)
+    log_odds_free: float = -0.40               # [log-odds] free-traversal update (p ~ 0.40)
+    log_odds_min: float = -5.0                 # [log-odds] lower clamp (prevents overflow)
+    log_odds_max: float = 5.0                  # [log-odds] upper clamp (prevents overflow)
+    log_odds_free_thresh: float = -0.35        # [log-odds] confirmed FREE if l <= thresh
+    log_odds_occ_thresh: float = 0.40          # [log-odds] confirmed OCCUPIED if l >= thresh
 
     # MPCC cost weights
     w_c: float = 0.05                          # contouring error weight; tiny tie-breaker (wall-driven line)
@@ -85,6 +103,13 @@ class SimConfig:
     @property
     def a_brake_safe(self) -> float:
         return self.a_brake_safe_ratio * abs(self.max_brake)
+
+    @property
+    def frontier_scan_max(self) -> float:
+        """Max arc-length to scan along the spline (beyond which Anti-ICS is non-binding at v_max)."""
+        horizon_reach = self.horizon * self.dt * self.max_speed + self.front_reach
+        stop_dist = self.max_speed * self.t_delay + (self.max_speed ** 2) / (2.0 * self.a_brake_safe)
+        return horizon_reach + stop_dist + 5.0
 
     @property
     def w_wall_lin(self) -> float:
