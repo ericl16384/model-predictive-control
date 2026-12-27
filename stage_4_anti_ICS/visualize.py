@@ -1,6 +1,6 @@
 """
 Stage 4 Visualization: 2D Track + 3-Circle Footprint + Live LOS Frontier & MPCC Horizon,
-Telemetry (v vs v_theta, steer, accel + power curve), and Live Kamm's Circle (G-G).
+Telemetry (v vs v_theta, steer, accel + power curve), and optional Live Kamm's Circle (G-G).
 Depends on `config.py` and `sim.py`.
 """
 
@@ -28,7 +28,7 @@ def car_polygon_points(x: float, y: float, psi: float, length: float = 3.2, widt
     return corners_local @ rot.T + np.array([x, y])
 
 
-def animate_results(res: dict) -> None:
+def animate_results(res: dict, show_kamm_circle: bool = False) -> None:
     cfg: SimConfig = res["cfg"]
     t = res["time"]
     track = res["track"]
@@ -54,8 +54,8 @@ def animate_results(res: dict) -> None:
     fig.canvas.manager.set_window_title(f"Stage 4: Anti-ICS MPCC + 3-Circle Footprint ({cfg.track_type})")
     gs = GridSpec(6, 2, width_ratios=[1.7, 1.0], figure=fig)
 
-    # Top-left: 2D Track + Corridor + 3-Circle Footprint + Live LOS Frontier & Horizon
-    ax_map = fig.add_subplot(gs[0:3, 0])
+    # Left column: 2D Track + Corridor + 3-Circle Footprint + Live LOS Frontier & Horizon
+    ax_map = fig.add_subplot(gs[0:3, 0] if show_kamm_circle else gs[:, 0])
     ax_map.plot(center[:, 0], center[:, 1], "--", color="gray", lw=1.2, label="Centerline")
     ax_map.plot(left_wall[:, 0], left_wall[:, 1], "-", color="#d62728", lw=1.2, alpha=0.75, label="Corridor")
     ax_map.plot(right_wall[:, 0], right_wall[:, 1], "-", color="#d62728", lw=1.2, alpha=0.75)
@@ -91,7 +91,8 @@ def animate_results(res: dict) -> None:
     ax_map.set_xlim(all_walls[:, 0].min() - margin, all_walls[:, 0].max() + margin)
     ax_map.set_ylim(all_walls[:, 1].min() - margin, all_walls[:, 1].max() + margin)
     ax_map.set_aspect("equal", adjustable="box")
-    ax_map.set_anchor("N")
+    if show_kamm_circle:
+        ax_map.set_anchor("N")
     ax_map.grid(True, alpha=0.3)
     ax_map.set_xlabel("x [m]")
     ax_map.set_ylabel("y [m]")
@@ -130,26 +131,29 @@ def animate_results(res: dict) -> None:
     ax_a.grid(True, alpha=0.3)
     ax_a.legend(loc="lower right", fontsize=8)
 
-    # Bottom-left: Live Kamm's Circle (G-G Diagram)
-    ax_gg = fig.add_subplot(gs[3:5, 0])
-    fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
-    ax_gg.add_patch(fric_circle)
-    ax_gg.plot(a_lat, a_long, color="lightgray", lw=0.8, alpha=0.7)
-    (gg_trail,) = ax_gg.plot([], [], color="#1f77b4", lw=1.5)
-    (gg_dot,) = ax_gg.plot([], [], "o", color="#d62728", ms=7, zorder=6)
+    # Optional bottom-left: Live Kamm's Circle (G-G Diagram)
+    gg_trail = None
+    gg_dot = None
+    if show_kamm_circle:
+        ax_gg = fig.add_subplot(gs[3:5, 0])
+        fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
+        ax_gg.add_patch(fric_circle)
+        ax_gg.plot(a_lat, a_long, color="lightgray", lw=0.8, alpha=0.7)
+        (gg_trail,) = ax_gg.plot([], [], color="#1f77b4", lw=1.5)
+        (gg_dot,) = ax_gg.plot([], [], "o", color="#d62728", ms=7, zorder=6)
 
-    lim = a_fric * 1.25
-    ax_gg.set_xlim(-lim, lim)
-    ax_gg.set_ylim(-lim, lim)
-    ax_gg.axhline(0, color="black", lw=0.6, alpha=0.4)
-    ax_gg.axvline(0, color="black", lw=0.6, alpha=0.4)
-    ax_gg.set_aspect("equal", adjustable="box")
-    ax_gg.set_anchor("NE")
-    ax_gg.grid(True, alpha=0.3)
-    ax_gg.set_title("Kamm's Circle (G-G)")
-    ax_gg.set_xlabel("a_lat [m/s²]")
-    ax_gg.set_ylabel("a_long [m/s²]")
-    ax_gg.legend(loc="upper right", fontsize=8)
+        lim = a_fric * 1.25
+        ax_gg.set_xlim(-lim, lim)
+        ax_gg.set_ylim(-lim, lim)
+        ax_gg.axhline(0, color="black", lw=0.6, alpha=0.4)
+        ax_gg.axvline(0, color="black", lw=0.6, alpha=0.4)
+        ax_gg.set_aspect("equal", adjustable="box")
+        ax_gg.set_anchor("NE")
+        ax_gg.grid(True, alpha=0.3)
+        ax_gg.set_title("Kamm's Circle (G-G)")
+        ax_gg.set_xlabel("a_lat [m/s²]")
+        ax_gg.set_ylabel("a_long [m/s²]")
+        ax_gg.legend(loc="upper right", fontsize=8)
 
     def update(frame: int):
         x, y, psi, v, _ = states[frame]
@@ -172,9 +176,15 @@ def animate_results(res: dict) -> None:
         cursor_delta.set_xdata([t_now, t_now])
         cursor_a.set_xdata([t_now, t_now])
 
-        start_idx = max(0, frame - 25)
-        gg_trail.set_data(a_lat[start_idx : frame + 1], a_long[start_idx : frame + 1])
-        gg_dot.set_data([a_lat[frame]], [a_long[frame]])
+        artists = [
+            car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
+            proj_dot, proj_link, cursor_v, cursor_delta, cursor_a, hud_text,
+        ]
+        if show_kamm_circle:
+            start_idx = max(0, frame - 25)
+            gg_trail.set_data(a_lat[start_idx : frame + 1], a_long[start_idx : frame + 1])
+            gg_dot.set_data([a_lat[frame]], [a_long[frame]])
+            artists.extend([gg_trail, gg_dot])
 
         a_tot = np.hypot(a_long[frame], a_lat[frame])
         fs_label = FAILSAFE_LABELS[int(failsafe_mode[frame])]
@@ -187,10 +197,7 @@ def animate_results(res: dict) -> None:
             f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | LOS = {d_visible[frame]:4.1f}/{cfg.vis_range:.0f} m\n"
             f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | mode = {fs_label} | solve = {solve_ms[frame]:4.1f} ms"
         )
-        return (
-            car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
-            proj_dot, proj_link, cursor_v, cursor_delta, cursor_a, gg_trail, gg_dot, hud_text,
-        )
+        return tuple(artists)
 
     anim = FuncAnimation(fig, update, frames=len(t), interval=int(cfg.dt * 1000), blit=False, repeat=True)
     plt.show()
