@@ -294,24 +294,25 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
-    # 4. Compute Time Stacked Bar Chart [ms]
+    # 4. Compute Time Stacked Bar Chart [ms] (snap=False & width=dt prevent sub-pixel gaps)
     ax_prof = fig.add_subplot(gs_right[3], sharex=ax_v)
     dt_ms = cfg.dt * 1000.0
-    bar_width = 0.85 * cfg.dt
-    bar_other = PolyCollection([], facecolors="#7f7f7f", edgecolors="none", zorder=2.0, label="Other")
-    bar_grid = PolyCollection([], facecolors="#2ca02c", edgecolors="none", zorder=2.1, label="Grid")
-    bar_lidar = PolyCollection([], facecolors="#ff7f0e", edgecolors="none", zorder=2.2, label="LiDAR")
-    bar_solve = PolyCollection([], facecolors="#1f77b4", edgecolors="none", zorder=2.3, label="MPC")
-    for poly in (bar_other, bar_grid, bar_lidar, bar_solve):
+    bar_width = cfg.dt
+    bar_solve = PolyCollection([], facecolors="#1f77b4", edgecolors="none", snap=False, zorder=2.0, label="MPC")
+    bar_lidar = PolyCollection([], facecolors="#ff7f0e", edgecolors="none", snap=False, zorder=2.1, label="LiDAR")
+    bar_grid = PolyCollection([], facecolors="#2ca02c", edgecolors="none", snap=False, zorder=2.2, label="Grid")
+    bar_other = PolyCollection([], facecolors="#7f7f7f", edgecolors="none", snap=False, zorder=2.3, label="Other")
+    for poly in (bar_solve, bar_lidar, bar_grid, bar_other):
         ax_prof.add_collection(poly)
 
-    ax_prof.axhline(dt_ms, color="red", ls=":", lw=1.1, zorder=4.0, label=f"dt ({dt_ms:.0f} ms)")
+    dt_cap_line = ax_prof.axhline(dt_ms, color="red", ls=":", lw=1.2, zorder=4.0, label=f"dt ({dt_ms:.0f} ms)")
     cursor_prof = ax_prof.axvline(0, color="red", lw=1.0, zorder=5.0)
     ax_prof.set_ylim(0.0, dt_ms * 1.15)
     ax_prof.set_ylabel("Compute [ms]")
     ax_prof.set_xlabel("Time [s]")
     ax_prof.grid(True, alpha=0.3)
-    ax_prof.legend(loc="upper right", fontsize=6.8, ncol=3, framealpha=0.85)
+    prof_legend = ax_prof.legend(loc="upper right", fontsize=6.8, ncol=3, framealpha=0.88)
+    prof_legend.set_zorder(6.0)
 
     # Optional bottom-left: Live Kamm's Circle (G-G Diagram)
     gg_all_line = None
@@ -337,7 +338,8 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         ax_gg.set_ylabel("a_long [m/s²]")
         ax_gg.legend(loc="upper right", fontsize=8)
 
-    # Strict bottom-to-top draw order for blitting
+    # Strict bottom-to-top draw order for blitting:
+    # on ax_prof, bars -> red dt cap -> time cursor -> legend on top
     map_artists = [occ_img, left_wall_line, right_wall_line]
     if cap_wall_line is not None:
         map_artists.append(cap_wall_line)
@@ -361,7 +363,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         v_line, vt_line, cursor_v,
         power_line, a_other_line, a_accel_line, a_brake_line, cursor_a,
         steer_line, cursor_delta,
-        bar_solve, bar_lidar, bar_grid, bar_other, cursor_prof,
+        bar_solve, bar_lidar, bar_grid, bar_other, dt_cap_line, cursor_prof, prof_legend,
     ]
     if show_kamm_circle:
         all_artists.extend([gg_all_line, gg_trail, gg_dot])
@@ -491,6 +493,13 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             bar_lidar.set_verts(_stacked_bar_verts(ts, y1, y2, bar_width))
             bar_grid.set_verts(_stacked_bar_verts(ts, y2, y3, bar_width))
             bar_other.set_verts(_stacked_bar_verts(ts, y3, y4, bar_width))
+
+            # Dynamically expand compute y-limit when a new peak is reached
+            peak_ms = float(np.max(y4)) if n_ready > 0 else 0.0
+            cur_ymax = ax_prof.get_ylim()[1]
+            if peak_ms > 0.95 * cur_ymax:
+                ax_prof.set_ylim(0.0, max(dt_ms * 1.15, peak_ms * 1.15))
+                fig.canvas.draw()
 
             if show_kamm_circle:
                 gg_all_line.set_data(a_lat_arr, a_long_arr)
