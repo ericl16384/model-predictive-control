@@ -1,7 +1,7 @@
 """
-Stage 4 Closed-Loop Simulation Runner, Track Generators, Geometric LOS Frontier,
-3-Circle Collision Verifier, Numerical Failsafe Ladder, and Live/Resumable Execution.
-Depends on `config.py`, `mpc.py`, and `save_load.py`.
+Stage 5 Closed-Loop Simulation Runner, Track Generators, LiDAR + Log-Odds Occupancy Grid
+Mapping, 3-Circle Collision Verifier, Numerical Failsafe Ladder, and Live/Resumable Execution.
+Depends on `config.py`, `mpc.py`, `world.py`, and `save_load.py`.
 """
 
 from pathlib import Path
@@ -12,6 +12,7 @@ import numpy as np
 from config import SimConfig
 from mpc import KinematicMPCC, ReferenceSpline, build_rk4_integrator
 from save_load import LiveSimBuffer, load_checkpoint
+from world import LidarSensor, OccupancyGrid
 
 
 # --- Track Waypoint Generators ---
@@ -107,7 +108,7 @@ def build_track(cfg: SimConfig) -> tuple[np.ndarray, bool]:
     raise ValueError(f"Unknown track_type: {cfg.track_type!r}")
 
 
-# --- Geometry: Wall Segments, LOS Frontier, and 3-Circle Verification ---
+# --- Geometry: Wall Segments & 3-Circle Verification ---
 
 def build_wall_segments(track: dict) -> tuple[np.ndarray, np.ndarray]:
     """Builds (P, Q) endpoint arrays for all corridor wall segments (including dead-end caps)."""
@@ -118,54 +119,6 @@ def build_wall_segments(track: dict) -> tuple[np.ndarray, np.ndarray]:
         p_list.append(np.array([left[0], left[-1]]))
         q_list.append(np.array([right[0], right[-1]]))
     return np.vstack(p_list), np.vstack(q_list)
-
-
-def compute_los_frontier(
-    x: float,
-    y: float,
-    theta: float,
-    spline: ReferenceSpline,
-    wall_P: np.ndarray,
-    wall_Q: np.ndarray,
-    vis_range: float,
-    ds: float = 0.5,
-) -> tuple[float, np.ndarray]:
-    """
-    Casts sightlines from (x, y) to future spline points up to vis_range and returns
-    (unwrapped_theta_frontier, frontier_xy) at the furthest continuously unobstructed point.
-    """
-    max_s = vis_range if spline.periodic else min(vis_range, max(0.0, spline.length - theta))
-    origin = np.array([x, y])
-    wall_S = wall_Q - wall_P
-    qp = wall_P - origin
-
-    best_s = 0.0
-    xr0, yr0, _, _, _ = spline.eval_point(theta)
-    best_xy = np.array([xr0, yr0])
-
-    s_samples = np.arange(ds, max_s + 1e-9, ds)
-    if not spline.periodic and max_s > 0.0 and (len(s_samples) == 0 or s_samples[-1] < max_s - 1e-6):
-        s_samples = np.append(s_samples, max_s)
-
-    for s_off in s_samples:
-        xr, yr, _, _, _ = spline.eval_point(theta + s_off)
-        r = np.array([xr - x, yr - y])
-        if np.hypot(r[0], r[1]) > vis_range:
-            break
-
-        rxs = r[0] * wall_S[:, 1] - r[1] * wall_S[:, 0]
-        valid = np.abs(rxs) > 1e-10
-        if np.any(valid):
-            rxs_v = rxs[valid]
-            t = (qp[valid, 0] * wall_S[valid, 1] - qp[valid, 1] * wall_S[valid, 0]) / rxs_v
-            u = (qp[valid, 0] * r[1] - qp[valid, 1] * r[0]) / rxs_v
-            if np.any((t > 1e-6) & (t < 1.0 - 1e-6) & (u >= 0.0) & (u <= 1.0)):
-                break
-
-        best_s = float(s_off)
-        best_xy = np.array([xr, yr])
-
-    return theta + best_s, best_xy
 
 
 def get_car_circles(x: float, y: float, psi: float, cfg: SimConfig) -> np.ndarray:
@@ -280,6 +233,10 @@ def prepare_simulation(
     init_state = np.array([x0_ref, y0_ref - 0.8, phi0_ref, 1.0, 0.0])
     n_steps = int(round(cfg.sim_duration / cfg.dt))
     buf = LiveSimBuffer(cfg, n_steps, track, spline.length, periodic, init_state)
+
+    occ_grid = OccupancyGrid.from_track(cfg, track)
+    occ_grid.mark_footprint_free(init_state[0], init_state[1], init_state[2])
+
     resume_state = {
         "a_prev": 0.0,
         "v_theta_prev": float(init_state[3]),
@@ -289,6 +246,7 @@ def prepare_simulation(
         "last_valid_U": None,
         "last_valid_X": None,
         "last_valid_V_theta": None,
+        "occ_log_odds": occ_grid.log_odds.copy(),
         "mpc_warm_start": None,
     }
     return buf, spline, resume_state
@@ -304,6 +262,13 @@ def _run_loop(
     cfg = buf.cfg
     start_k = buf.n_completed
     wall_P, wall_Q = build_wall_segments(buf.track)
+    lidar = LidarSensor(cfg, wall_P, wall_Q)
+    occ_grid = OccupancyGrid.from_track(cfg, buf.track)
+    if resume_state.get("occ_log_odds") is not None:
+        occ_grid.log_odds[:] = resume_state["occ_log_odds"]
+    else:
+        occ_grid.mark_footprint_free(buf.states[0, 0], buf.states[0, 1], buf.states[0, 2])
+
     mpc = KinematicMPCC(cfg, spline)
     mpc.set_warm_start(resume_state.get("mpc_warm_start"))
     plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
@@ -328,6 +293,7 @@ def _run_loop(
             "last_valid_U": last_valid_U,
             "last_valid_X": last_valid_X,
             "last_valid_V_theta": last_valid_V_theta,
+            "occ_log_odds": occ_grid.log_odds.copy(),
             "mpc_warm_start": mpc.get_warm_start(),
         }
 
@@ -352,9 +318,12 @@ def _run_loop(
             e_l = -cos_phi * ex - sin_phi * ey
             a_lat = (state[3] ** 2) * np.tan(state[4]) / cfg.wheelbase
 
-            theta_frontier, frontier_xy = compute_los_frontier(
-                state[0], state[1], theta, spline, wall_P, wall_Q, cfg.vis_range
-            )
+            # Stage 5: LiDAR scan -> raw log-odds grid update -> footprint-wide spline frontier
+            scan = lidar.scan(state[0], state[1], state[2], tick=k)
+            occ_grid.update(scan["origin"], scan["endpoints"], scan["hits"])
+            theta_frontier, frontier_xy = occ_grid.compute_spline_frontier(theta, spline)
+            free_area, occ_area = occ_grid.mapped_areas()
+
             clr = compute_min_wall_clearance(state[0], state[1], state[2], wall_P, wall_Q, cfg)
 
             if k in cfg.force_fail_steps:
@@ -416,6 +385,12 @@ def _run_loop(
                 s_ics=sol["s_ics"],
                 failsafe_mode=fs_mode,
                 converged=sol["converged"],
+                lidar_origins=scan["origin"],
+                lidar_angles=scan["angles"].astype(np.float32),
+                lidar_ranges=scan["ranges"].astype(np.float32),
+                lidar_hits=scan["hits"],
+                mapped_free_area=free_area,
+                mapped_occ_area=occ_area,
             )
 
             if save_path is not None and save_every > 0 and (k + 1) % save_every == 0:
@@ -445,8 +420,9 @@ def start_live_simulation(
         cfg=cfg, resume_from=resume_from, target_duration=target_duration
     )
     print(
-        f"[Note] Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
-        f"R_vis={buf.cfg.vis_range:.1f} m | t_delay={buf.cfg.t_delay:.2f} s | save={save_path}"
+        f"[Note] Stage 5 | Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
+        f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
+        f"grid={buf.cfg.grid_res:.2f} m | save={save_path}"
     )
 
     if not generate or spline is None or buf.n_completed >= buf.n_steps:
@@ -476,8 +452,9 @@ def run_simulation(
         cfg=cfg, resume_from=resume_from, target_duration=target_duration
     )
     print(
-        f"[Note] Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
-        f"R_vis={buf.cfg.vis_range:.1f} m | t_delay={buf.cfg.t_delay:.2f} s"
+        f"[Note] Stage 5 | Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
+        f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
+        f"grid={buf.cfg.grid_res:.2f} m"
     )
     if spline is not None and buf.n_completed < buf.n_steps:
         _run_loop(buf, spline, resume_state, save_path=save_path, save_every=save_every)
@@ -494,8 +471,9 @@ if __name__ == "__main__":
     laps = results["progress"][-1] / results["track_length"]
     n_col = int(np.sum(results["collisions"]))
     n_fs = int(np.sum(results["failsafe_mode"] > 0))
-    print(f"Stage 4 MPCC complete ({len(results['time'])} steps, track='{cfg.track_type}').")
+    print(f"Stage 5 LiDAR + MPCC complete ({len(results['time'])} steps, track='{cfg.track_type}').")
     print(f"Distance / Laps:    {results['progress'][-1]:.1f} m ({laps:.2f} laps)")
+    print(f"Mapped free / occ:  {results['mapped_free_area'][-1]:.1f} m^2 / {results['mapped_occ_area'][-1]:.1f} m^2")
     print(f"Min 3-circle clr:   {np.min(results['min_clearance']):+.3f} m | Collisions: {n_col}")
     print(f"Max s_wall / s_ics: {np.max(results['s_wall_max']):.4f} m / {np.max(results['s_ics']):.4f} m")
     print(f"Failsafe ticks:     {n_fs} (SHIFTED={int(np.sum(results['failsafe_mode']==1))}, EBRAKE={int(np.sum(results['failsafe_mode']==2))})")
