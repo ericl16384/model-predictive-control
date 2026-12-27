@@ -96,3 +96,8 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 7. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, and tight recovery maneuvers.
 8. **Reverse mode option:** Cusp-splitting reverse mode.
 9. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF/UKF, actuation latency (calibrating `d_0` and `tau_lat`), traction-loss handling, and fixed non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark) when porting the solver to `acados`.
+
+#### Usage Examples
+##### Stage 5: LiDAR
+`python visualize.py --track blind_loop --duration 35`
+`python visualize.py --track dead_end --duration 15`
