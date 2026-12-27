@@ -1,0 +1,491 @@
+"""
+Stage 6 Closed-Loop Simulation Runner, LiDAR + Log-Odds Occupancy Grid Mapping,
+3-Circle Collision Verifier (Walls + Circular Obstacles), Numerical Failsafe Ladder,
+Per-Component Compute Timing Profiler, and Live/Resumable Execution.
+Depends on `config.py`, `mpc.py`, `world.py`, and `save_load.py`.
+"""
+
+import inspect
+from pathlib import Path
+import threading
+import time
+import traceback
+import numpy as np
+
+from config import SimConfig
+from mpc import KinematicMPCC, ReferenceSpline, build_rk4_integrator
+from save_load import LiveSimBuffer, load_checkpoint
+from world import LidarSensor, OccupancyGrid, build_track, build_wall_segments
+
+
+# --- Track Spec Unpacking Helpers ---
+
+def _unpack_track_spec(spec, cfg: SimConfig) -> dict:
+    """Normalizes `world.build_track(cfg)` output (dict or tuple) into a standard dict."""
+    if isinstance(spec, dict):
+        waypoints = np.asarray(spec["waypoints"], dtype=np.float64)
+        periodic = bool(spec.get("periodic", True))
+        hw_left = spec.get("hw_left", None)
+        hw_right = spec.get("hw_right", None)
+        obstacles = spec.get("obstacles", None)
+        start_s = spec.get("start_s", None)
+        start_pose = spec.get("start_pose", None)
+    else:
+        waypoints = np.asarray(spec[0], dtype=np.float64)
+        periodic = bool(spec[1])
+        hw_left = spec[2] if len(spec) > 2 else None
+        hw_right = spec[3] if len(spec) > 3 else None
+        obstacles = spec[4] if len(spec) > 4 else None
+        start_s = spec[5] if len(spec) > 5 else None
+        start_pose = None
+
+    if obstacles is None or len(obstacles) == 0:
+        obs_arr = np.empty((0, 3), dtype=np.float64)
+    else:
+        obs_arr = np.asarray(obstacles, dtype=np.float64).reshape(-1, 3)
+
+    return {
+        "waypoints": waypoints,
+        "periodic": periodic,
+        "hw_left": None if hw_left is None else np.asarray(hw_left, dtype=np.float64),
+        "hw_right": None if hw_right is None else np.asarray(hw_right, dtype=np.float64),
+        "obstacles": obs_arr,
+        "start_s": start_s,
+        "start_pose": None if start_pose is None else np.asarray(start_pose, dtype=np.float64),
+    }
+
+
+def _build_reference_spline(spec: dict, cfg: SimConfig) -> ReferenceSpline:
+    """Constructs `ReferenceSpline` with optional asymmetric half-width profiles."""
+    pad_fwd = cfg.horizon * cfg.dt * cfg.max_speed + 25.0
+    kwargs = {"pad_fwd": pad_fwd, "periodic": spec["periodic"]}
+    sig = inspect.signature(ReferenceSpline.__init__)
+    if "hw_left" in sig.parameters:
+        kwargs["hw_left"] = spec["hw_left"]
+    if "hw_right" in sig.parameters:
+        kwargs["hw_right"] = spec["hw_right"]
+    return ReferenceSpline(spec["waypoints"], **kwargs)
+
+
+def _sample_track_from_spline(spline: ReferenceSpline, spec: dict, cfg: SimConfig) -> dict:
+    """Samples centerline, left/right walls, and attaches circular obstacles."""
+    sig = inspect.signature(spline.sample_track)
+    if "half_width" in sig.parameters:
+        param = sig.parameters["half_width"]
+        if param.default is inspect.Parameter.empty:
+            track = spline.sample_track(cfg.corridor_half_width)
+        elif spec["hw_left"] is not None or spec["hw_right"] is not None:
+            track = spline.sample_track()
+        else:
+            track = spline.sample_track(cfg.corridor_half_width)
+    else:
+        track = spline.sample_track()
+    track["obstacles"] = spec["obstacles"]
+    return track
+
+
+def _make_lidar(cfg: SimConfig, wall_P: np.ndarray, wall_Q: np.ndarray, obstacles: np.ndarray | None) -> LidarSensor:
+    sig = inspect.signature(LidarSensor.__init__)
+    if "obstacles" in sig.parameters:
+        return LidarSensor(cfg, wall_P, wall_Q, obstacles=obstacles)
+    return LidarSensor(cfg, wall_P, wall_Q)
+
+
+# --- Geometry: 3-Circle Footprint & Collision Verification ---
+
+def get_car_circles(x: float, y: float, psi: float, cfg: SimConfig) -> np.ndarray:
+    """Returns (3, 2) world coordinates of the 3-circle vehicle footprint centers."""
+    c, s = np.cos(psi), np.sin(psi)
+    offsets = np.asarray(cfg.circle_offsets)
+    return np.column_stack([x + offsets * c, y + offsets * s])
+
+
+def compute_min_wall_clearance(
+    x: float,
+    y: float,
+    psi: float,
+    wall_P: np.ndarray,
+    wall_Q: np.ndarray,
+    cfg: SimConfig,
+    obstacles: np.ndarray | None = None,
+) -> float:
+    """
+    Exact minimum Euclidean clearance [m] from the 3-circle vehicle footprint
+    to all corridor wall segments and optional circular obstacles (ox, oy, radius).
+    """
+    centers = get_car_circles(x, y, psi, cfg)
+    seg = wall_Q - wall_P
+    seg_len_sq = np.sum(seg * seg, axis=1) + 1e-12
+
+    min_clr = np.inf
+    for cx, cy in centers:
+        ap_x = cx - wall_P[:, 0]
+        ap_y = cy - wall_P[:, 1]
+        proj = np.clip((ap_x * seg[:, 0] + ap_y * seg[:, 1]) / seg_len_sq, 0.0, 1.0)
+        dx = ap_x - proj * seg[:, 0]
+        dy = ap_y - proj * seg[:, 1]
+        d_wall = float(np.sqrt(np.min(dx * dx + dy * dy))) - cfg.circle_radius
+        if d_wall < min_clr:
+            min_clr = d_wall
+
+        if obstacles is not None and len(obstacles) > 0:
+            d_obs = np.hypot(cx - obstacles[:, 0], cy - obstacles[:, 1]) - obstacles[:, 2] - cfg.circle_radius
+            min_obs = float(np.min(d_obs))
+            if min_obs < min_clr:
+                min_clr = min_obs
+
+    return min_clr
+
+
+# --- Numerical Failsafe Ladder (n+2+ Emergency Braking & Distance-Tracked Steering) ---
+
+def compute_ebrake_control(
+    state: np.ndarray,
+    ref_xy: np.ndarray,
+    cfg: SimConfig,
+) -> np.ndarray:
+    """
+    Kamm-limited maximum safe braking with position/arc-length distance-tracked
+    pure-pursuit steering along the last valid planned path.
+    """
+    x, y, psi, v, delta = state
+
+    dists_sq = (ref_xy[:, 0] - x) ** 2 + (ref_xy[:, 1] - y) ** 2
+    idx0 = int(np.argmin(dists_sq))
+    seg_len = np.hypot(np.diff(ref_xy[:, 0]), np.diff(ref_xy[:, 1]))
+    s_cum = np.concatenate(([0.0], np.cumsum(seg_len)))
+    lookahead = max(2.0, 0.5 * v)
+    target_s = min(s_cum[-1], s_cum[idx0] + lookahead)
+    target_idx = min(int(np.searchsorted(s_cum, target_s)), len(ref_xy) - 1)
+    tx, ty = ref_xy[target_idx]
+
+    c, s = np.cos(psi), np.sin(psi)
+    dx_b = c * (tx - x) + s * (ty - y)
+    dy_b = -s * (tx - x) + c * (ty - y)
+    ld_sq = dx_b * dx_b + dy_b * dy_b + 1e-6
+    delta_des = float(np.clip(np.arctan2(2.0 * cfg.wheelbase * dy_b, ld_sq), -cfg.max_steer, cfg.max_steer))
+    delta_dot_cmd = float(np.clip((delta_des - delta) / cfg.dt, -cfg.max_steer_rate, cfg.max_steer_rate))
+
+    a_lat = (v**2) * np.tan(delta) / cfg.wheelbase
+    a_long_fric = float(np.sqrt(max(0.0, (cfg.mu * cfg.g) ** 2 - a_lat**2)))
+    if v > 0.05:
+        a_cmd = float(max(cfg.max_brake, -a_long_fric, -v / cfg.dt))
+    else:
+        a_cmd = 0.0
+    return np.array([a_cmd, delta_dot_cmd])
+
+
+# --- Setup, Stepping Loop, Synchronous & Live Simulation Runners ---
+
+def prepare_simulation(
+    cfg: SimConfig | None = None,
+    resume_from: str | Path | None = None,
+    target_duration: float | None = None,
+) -> tuple[LiveSimBuffer, ReferenceSpline | None, dict]:
+    """Initializes a fresh or resumed LiveSimBuffer (plus spline if further steps remain)."""
+    if resume_from is not None:
+        ckpt = load_checkpoint(resume_from)
+        cfg = ckpt["cfg"]
+        if target_duration is not None and target_duration > cfg.sim_duration:
+            cfg.sim_duration = target_duration
+        n_steps = max(int(round(cfg.sim_duration / cfg.dt)), ckpt["n_completed"])
+        buf = LiveSimBuffer(
+            cfg, n_steps, ckpt["track"], ckpt["track_length"], ckpt["periodic"],
+            ckpt["logs"]["states"][0],
+        )
+        buf.load_prefix(ckpt["logs"], ckpt["n_completed"])
+        resume_state = ckpt["resume_state"]
+        spline = None
+        if buf.n_completed < n_steps:
+            spec = _unpack_track_spec(build_track(cfg), cfg)
+            spline = _build_reference_spline(spec, cfg)
+        return buf, spline, resume_state
+
+    if cfg is None:
+        cfg = SimConfig()
+    if target_duration is not None:
+        cfg.sim_duration = target_duration
+
+    spec = _unpack_track_spec(build_track(cfg), cfg)
+    spline = _build_reference_spline(spec, cfg)
+    track = _sample_track_from_spline(spline, spec, cfg)
+
+    if spec["start_pose"] is not None:
+        sx, sy, spsi = spec["start_pose"][:3]
+        init_state = np.array([sx, sy, spsi, 1.0, 0.0], dtype=np.float64)
+    else:
+        s0 = float(spec["start_s"]) if spec["start_s"] is not None else 0.0
+        x0_ref, y0_ref, _, _, phi0_ref = spline.eval_point(s0)
+        init_state = np.array([x0_ref, y0_ref - 0.8, phi0_ref, 1.0, 0.0], dtype=np.float64)
+
+    n_steps = int(round(cfg.sim_duration / cfg.dt))
+    buf = LiveSimBuffer(cfg, n_steps, track, spline.length, spec["periodic"], init_state)
+
+    occ_grid = OccupancyGrid.from_track(cfg, track)
+    occ_grid.mark_footprint_free(init_state[0], init_state[1], init_state[2])
+
+    resume_state = {
+        "a_prev": 0.0,
+        "v_theta_prev": float(init_state[3]),
+        "theta": spline.project(init_state[0], init_state[1]),
+        "total_progress": 0.0,
+        "fail_count": 0,
+        "last_valid_U": None,
+        "last_valid_X": None,
+        "last_valid_V_theta": None,
+        "occ_log_odds": occ_grid.log_odds.copy(),
+        "mpc_warm_start": None,
+    }
+    return buf, spline, resume_state
+
+
+def _run_loop(
+    buf: LiveSimBuffer,
+    spline: ReferenceSpline,
+    resume_state: dict,
+    save_path: str | Path | None = None,
+    save_every: int = 10,
+) -> None:
+    cfg = buf.cfg
+    start_k = buf.n_completed
+    wall_P, wall_Q = build_wall_segments(buf.track)
+    obstacles = buf.track.get("obstacles", None)
+    lidar = _make_lidar(cfg, wall_P, wall_Q, obstacles)
+    occ_grid = OccupancyGrid.from_track(cfg, buf.track)
+    if resume_state.get("occ_log_odds") is not None:
+        occ_grid.log_odds[:] = resume_state["occ_log_odds"]
+    else:
+        occ_grid.mark_footprint_free(buf.states[0, 0], buf.states[0, 1], buf.states[0, 2])
+
+    mpc = KinematicMPCC(cfg, spline)
+    mpc.set_warm_start(resume_state.get("mpc_warm_start"))
+    plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
+
+    state = buf.states[start_k].copy()
+    a_prev = float(resume_state["a_prev"])
+    v_theta_prev = float(resume_state["v_theta_prev"])
+    theta = float(resume_state["theta"])
+    total_progress = float(resume_state["total_progress"])
+    fail_count = int(resume_state["fail_count"])
+    last_valid_U = resume_state["last_valid_U"]
+    last_valid_X = resume_state["last_valid_X"]
+    last_valid_V_theta = resume_state["last_valid_V_theta"]
+
+    def current_resume_state() -> dict:
+        return {
+            "a_prev": a_prev,
+            "v_theta_prev": v_theta_prev,
+            "theta": theta,
+            "total_progress": total_progress,
+            "fail_count": fail_count,
+            "last_valid_U": last_valid_U,
+            "last_valid_X": last_valid_X,
+            "last_valid_V_theta": last_valid_V_theta,
+            "occ_log_odds": occ_grid.log_odds.copy(),
+            "mpc_warm_start": mpc.get_warm_start(),
+        }
+
+    try:
+        for k in range(start_k, buf.n_steps):
+            if buf.stop_event.is_set():
+                break
+
+            t_tick_start = time.perf_counter()
+
+            prev_theta = theta
+            theta = spline.project(state[0], state[1], last_theta=prev_theta)
+            d_theta = theta - prev_theta
+            if buf.periodic:
+                if d_theta < -0.5 * spline.length:
+                    d_theta += spline.length
+                elif d_theta > 0.5 * spline.length:
+                    d_theta -= spline.length
+            total_progress += d_theta
+
+            xr, yr, cos_phi, sin_phi, _ = spline.eval_point(theta)
+            ex, ey = state[0] - xr, state[1] - yr
+            e_c = sin_phi * ex - cos_phi * ey
+            e_l = -cos_phi * ex - sin_phi * ey
+            a_lat = (state[3] ** 2) * np.tan(state[4]) / cfg.wheelbase
+
+            # LiDAR scan
+            t0_lidar = time.perf_counter()
+            scan = lidar.scan(state[0], state[1], state[2], tick=k)
+            lidar_ms = (time.perf_counter() - t0_lidar) * 1000.0
+
+            # Occupancy grid update + footprint-wide spline frontier
+            t0_grid = time.perf_counter()
+            occ_grid.update(scan["origin"], scan["endpoints"], scan["hits"])
+            theta_frontier, frontier_xy = occ_grid.compute_spline_frontier(theta, spline)
+            free_area, occ_area = occ_grid.mapped_areas()
+            grid_ms = (time.perf_counter() - t0_grid) * 1000.0
+
+            clr = compute_min_wall_clearance(
+                state[0], state[1], state[2], wall_P, wall_Q, cfg, obstacles=obstacles
+            )
+
+            if k in cfg.force_fail_steps:
+                sol = {"converged": False, "solve_ms": 0.0, "s_wall_max": 0.0, "s_ics": 0.0}
+            else:
+                sol = mpc.solve(state, theta, a_prev, v_theta_prev, theta_frontier)
+
+            if sol["converged"]:
+                fail_count = 0
+                fs_mode = 0
+                u_cmd = sol["u0"]
+                v_theta_cmd = sol["v_theta0"]
+                X_pred = sol["X_pred"]
+                last_valid_U = sol["U_pred"]
+                last_valid_X = sol["X_pred"]
+                last_valid_V_theta = sol["V_theta_pred"]
+            else:
+                fail_count += 1
+                if fail_count == 1 and last_valid_U is not None and last_valid_U.shape[1] >= 2:
+                    fs_mode = 1
+                    u_cmd = last_valid_U[:, 1]
+                    v_theta_cmd = float(last_valid_V_theta[1])
+                    X_pred = np.hstack([last_valid_X[:, 1:], last_valid_X[:, -1:]])
+                else:
+                    fs_mode = 2
+                    ref_xy = last_valid_X[:2, :].T if last_valid_X is not None else buf.track["center"]
+                    u_cmd = compute_ebrake_control(state, ref_xy, cfg)
+                    v_theta_cmd = float(state[3])
+                    X_pred = (
+                        last_valid_X
+                        if last_valid_X is not None
+                        else np.repeat(state[:, None], cfg.horizon + 1, axis=1)
+                    )
+
+            next_state = np.array(plant_rk4(state, u_cmd)).flatten()
+            a_prev = float(u_cmd[0])
+            v_theta_prev = v_theta_cmd
+            state = next_state
+
+            tick_total_ms = (time.perf_counter() - t_tick_start) * 1000.0
+            other_ms = max(0.0, tick_total_ms - sol["solve_ms"] - lidar_ms - grid_ms)
+
+            buf.record_step(
+                k,
+                next_state,
+                controls=u_cmd,
+                v_theta=v_theta_cmd,
+                theta=theta,
+                progress=total_progress,
+                ref_proj=np.array([xr, yr]),
+                e_c=e_c,
+                e_l=e_l,
+                predictions=X_pred,
+                a_lat=a_lat,
+                solve_times_ms=sol["solve_ms"],
+                lidar_times_ms=lidar_ms,
+                grid_times_ms=grid_ms,
+                other_times_ms=other_ms,
+                theta_frontier=theta_frontier,
+                frontier_xy=frontier_xy,
+                d_visible=theta_frontier - theta,
+                min_clearance=clr,
+                collisions=clr < 0.0,
+                s_wall_max=sol["s_wall_max"],
+                s_ics=sol["s_ics"],
+                failsafe_mode=fs_mode,
+                converged=sol["converged"],
+                lidar_origins=scan["origin"],
+                lidar_angles=scan["angles"].astype(np.float32),
+                lidar_ranges=scan["ranges"].astype(np.float32),
+                lidar_hits=scan["hits"],
+                mapped_free_area=free_area,
+                mapped_occ_area=occ_area,
+            )
+
+            if save_path is not None and save_every > 0 and (k + 1) % save_every == 0:
+                buf.save(save_path, current_resume_state())
+    except Exception as exc:
+        traceback.print_exc()
+        with buf.lock:
+            buf.error = exc
+    finally:
+        if save_path is not None and buf.n_completed > start_k:
+            buf.save(save_path, current_resume_state())
+        with buf.lock:
+            buf.done = True
+
+
+def start_live_simulation(
+    cfg: SimConfig | None = None,
+    *,
+    save_path: str | Path | None = "sim_save.npz",
+    resume_from: str | Path | None = None,
+    target_duration: float | None = None,
+    save_every: int = 10,
+    generate: bool = True,
+) -> tuple[LiveSimBuffer, threading.Thread | None]:
+    """Starts (or resumes) simulation generation in a background thread and returns a LiveSimBuffer."""
+    buf, spline, resume_state = prepare_simulation(
+        cfg=cfg, resume_from=resume_from, target_duration=target_duration
+    )
+    print(
+        f"[Note] Stage 6 | Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
+        f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
+        f"grid={buf.cfg.grid_res:.2f} m | save={save_path}"
+    )
+
+    if not generate or spline is None or buf.n_completed >= buf.n_steps:
+        with buf.lock:
+            buf.done = True
+        return buf, None
+
+    thread = threading.Thread(
+        target=_run_loop,
+        args=(buf, spline, resume_state, save_path, save_every),
+        daemon=True,
+    )
+    thread.start()
+    return buf, thread
+
+
+def run_simulation(
+    cfg: SimConfig | None = None,
+    *,
+    save_path: str | Path | None = None,
+    resume_from: str | Path | None = None,
+    target_duration: float | None = None,
+    save_every: int = 10,
+) -> dict:
+    """Runs (or resumes) a simulation synchronously and returns the standard results dict."""
+    buf, spline, resume_state = prepare_simulation(
+        cfg=cfg, resume_from=resume_from, target_duration=target_duration
+    )
+    print(
+        f"[Note] Stage 6 | Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
+        f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
+        f"grid={buf.cfg.grid_res:.2f} m"
+    )
+    if spline is not None and buf.n_completed < buf.n_steps:
+        _run_loop(buf, spline, resume_state, save_path=save_path, save_every=save_every)
+    else:
+        with buf.lock:
+            buf.done = True
+    return buf.to_dict()
+
+
+if __name__ == "__main__":
+    results = run_simulation(save_path="sim_save.npz")
+    cfg = results["cfg"]
+    a_tot = np.hypot(results["controls"][:, 0], results["a_lat"])
+    laps = results["progress"][-1] / results["track_length"]
+    n_col = int(np.sum(results["collisions"]))
+    n_fs = int(np.sum(results["failsafe_mode"] > 0))
+    print(f"Stage 6 LiDAR + MPCC complete ({len(results['time'])} steps, track='{cfg.track_type}').")
+    print(f"Distance / Laps:    {results['progress'][-1]:.1f} m ({laps:.2f} laps)")
+    print(f"Mapped free / occ:  {results['mapped_free_area'][-1]:.1f} m^2 / {results['mapped_occ_area'][-1]:.1f} m^2")
+    print(f"Min 3-circle clr:   {np.min(results['min_clearance']):+.3f} m | Collisions: {n_col}")
+    print(f"Max s_wall / s_ics: {np.max(results['s_wall_max']):.4f} m / {np.max(results['s_ics']):.4f} m")
+    print(f"Failsafe ticks:     {n_fs} (SHIFTED={int(np.sum(results['failsafe_mode']==1))}, EBRAKE={int(np.sum(results['failsafe_mode']==2))})")
+    print(f"Max / Final speed:  {np.max(results['states'][:, 3]):.2f} / {results['states'][-1, 3]:.2f} m/s")
+    print(f"Peak |a_total|:     {np.max(a_tot):.2f} / {cfg.mu * cfg.g:.2f} m/s^2 (mu*g)")
+    print(
+        f"Mean compute [ms]:  MPC={np.mean(results['solve_times_ms']):.2f} | "
+        f"LiDAR={np.mean(results['lidar_times_ms']):.2f} | "
+        f"Grid={np.mean(results['grid_times_ms']):.2f} | "
+        f"Other={np.mean(results['other_times_ms']):.2f}"
+    )

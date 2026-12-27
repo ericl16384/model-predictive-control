@@ -1,0 +1,121 @@
+"""
+Configuration parameters for Stage 6 Wide Circuit, Asymmetric Variable-Width Splines,
+Circular Obstacles, LiDAR Log-Odds Occupancy Grid & Unified MPCC simulation.
+"""
+
+from dataclasses import dataclass
+import numpy as np
+
+
+@dataclass
+class SimConfig:
+    # Track selection: "wide_circuit", "blind_loop", "dead_end", "rectangle", "figure8"
+    track_type: str = "wide_circuit"
+
+    # Vehicle & physics parameters
+    wheelbase: float = 2.5                     # [m]
+    max_steer: float = np.deg2rad(35.0)        # [rad]
+    max_steer_rate: float = np.deg2rad(500.0)  # [rad/s]
+    max_accel: float = 4.5                     # [m/s^2] low-speed torque limit
+    max_brake: float = -6.0                    # [m/s^2]
+    power_to_mass: float = 44.0                # [W/kg] = P_max / m (caps high-speed accel)
+    mu: float = 0.80                           # [-] tire-road friction coefficient
+    g: float = 9.81                            # [m/s^2]
+    max_speed: float = 30.0                    # [m/s]
+    min_speed: float = 0.0                     # [m/s]
+
+    # MPC parameters
+    dt: float = 0.2                            # [s]
+    horizon: int = 20                          # [steps]
+    sim_duration: float = 120.0                # [s]
+
+    # Reference path & corridor parameters
+    fig8_a: float = 12.0                       # [m]
+    fig8_b: float = 6.0                        # [m]
+    rect_a: float = 40.0                       # [m]
+    rect_b: float = 10.0                       # [m]
+    rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
+    corridor_half_width: float = 2.5           # [m] default scalar half-width for uniform tracks
+
+    # 3-circle footprint enclosing 3.2 m x 1.6 m body (x in [-0.4, 2.8] from rear axle)
+    circle_offsets: tuple[float, ...] = (0.1333, 1.2, 2.2667)  # [m] along chassis centerline
+    circle_radius: float = 0.962               # [m] circumscribes each 1.067 m x 1.6 m third
+    wall_hard_pad: float = 0.05                # [m] mandatory hard clearance beyond 3-circle footprint
+
+    # TODO: Calibrate placeholders once sensor noise & actuation latency are modeled in sim
+    wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
+    wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
+
+    # Stage 4: Anti-ICS & Failsafe parameters
+    vis_range: float = 100.0                   # [m] nominal sensor range reference
+    max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
+    a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
+    force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
+
+    # Stage 5/6: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
+    lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
+    lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
+    lidar_range: float = 100.0                 # [m] max LiDAR range (50 m for Lap 1 top speed)
+    lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
+    lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
+    lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)
+
+    # Stage 5: Raw (uninflated) log-odds occupancy grid parameters (static world, clamped)
+    grid_res: float = 0.25                     # [m/cell]
+    grid_pad: float = 4.0                      # [m] padding around track bounding box
+    log_odds_occ: float = 0.85                 # [log-odds] hit update (p ~ 0.70)
+    log_odds_free: float = -0.40               # [log-odds] free-traversal update (p ~ 0.40)
+    log_odds_min: float = -5.0                 # [log-odds] lower clamp (prevents overflow)
+    log_odds_max: float = 5.0                  # [log-odds] upper clamp (prevents overflow)
+    log_odds_free_thresh: float = -0.35        # [log-odds] confirmed FREE if l <= thresh
+    log_odds_occ_thresh: float = 0.40          # [log-odds] confirmed OCCUPIED if l >= thresh
+
+    # MPCC cost weights
+    w_c: float = 0.01                          # contouring error weight; tiny tie-breaker (wall-driven line)
+    w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
+    w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
+    w_wall: float = 40.0                       # normalized speed-dependent cubic wall cushion weight
+    w_psi: float = 0.0                         # small heading alignment weight (can zero later)
+    w_a: float = 0.05                          # longitudinal acceleration weight
+    w_delta_dot: float = 2.0                   # steering rate weight
+    w_da: float = 0.3                          # longitudinal accel smoothness
+    w_dv_theta: float = 0.01                   # virtual progress speed smoothness
+    w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
+    w_slack_quad: float = 2000.0
+
+    # Stage 4: Exact-penalty safety slack multipliers (never hardcode linear slack weights)
+    wall_slack_margin: float = 5.0             # [-] multiplier over max cumulative progress reward
+    ics_slack_margin: float = 5.0              # [-] multiplier over max cumulative progress reward
+    w_imp: float = 50.0                        # impact kinetic energy penalty (s_wall * v^2)
+
+    @property
+    def effective_corridor_half_width(self) -> float:
+        return self.corridor_half_width - self.circle_radius - self.wall_hard_pad
+
+    @property
+    def front_reach(self) -> float:
+        """Distance from rear axle to the frontmost padded 3-circle boundary."""
+        return max(self.circle_offsets) + self.circle_radius + self.wall_hard_pad
+
+    @property
+    def t_delay(self) -> float:
+        return self.max_failsafe_steps * self.dt
+
+    @property
+    def a_brake_safe(self) -> float:
+        return self.a_brake_safe_ratio * abs(self.max_brake)
+
+    @property
+    def frontier_scan_max(self) -> float:
+        """Max arc-length to scan along the spline (beyond which Anti-ICS is non-binding at v_max)."""
+        horizon_reach = self.horizon * self.dt * self.max_speed + self.front_reach
+        stop_dist = self.max_speed * self.t_delay + (self.max_speed ** 2) / (2.0 * self.a_brake_safe)
+        return horizon_reach + stop_dist + 5.0
+
+    @property
+    def w_wall_lin(self) -> float:
+        return self.wall_slack_margin * self.horizon * self.w_prog * self.max_speed
+
+    @property
+    def w_ics_lin(self) -> float:
+        return self.ics_slack_margin * self.horizon * self.w_prog * self.max_speed
