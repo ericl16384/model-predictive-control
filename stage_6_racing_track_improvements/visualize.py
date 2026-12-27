@@ -1,6 +1,6 @@
 """
-Stage 5 Visualization: Live-Streaming & Playback 2D Track + Log-Odds Occupancy Grid
-(Grayscale with Green Free / Red Blocked Tints) + Current LiDAR Intersections +
+Stage 6 Visualization: Live-Streaming & Playback 2D Wide/Variable-Width Track +
+Circular Obstacles + Log-Odds Occupancy Grid + Current LiDAR Intersections +
 Anti-ICS Stopping Distance on Spline + 3-Circle Footprint + MPCC Horizon, Telemetry,
 and optional Kamm's Circle.
 Depends on `config.py`, `world.py`, `sim.py`, and `save_load.py`.
@@ -87,6 +87,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     init_pose = source.states[0, :3] if is_live else source["states"][0, :3]
 
     center, left_wall, right_wall = track["center"], track["left"], track["right"]
+    obstacles = track.get("obstacles", np.zeros((0, 3), dtype=np.float64))
     seg_d = np.hypot(np.diff(center[:, 0]), np.diff(center[:, 1]))
     s_raw = np.concatenate(([0.0], np.cumsum(seg_d)))
     s_center = s_raw * (track_len / s_raw[-1]) if s_raw[-1] > 0 else s_raw
@@ -94,12 +95,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     a_fric = cfg.mu * cfg.g
     max_steer_deg = np.rad2deg(cfg.max_steer)
 
-    # Local occupancy grid replayed in sync with the active playback frame
     vis_grid = OccupancyGrid.from_track(cfg, track)
     vis_grid.mark_footprint_free(*init_pose)
 
     fig = plt.figure(figsize=(14, 8), layout="constrained")
-    fig.canvas.manager.set_window_title(f"Stage 5: LiDAR Log-Odds Grid + MPCC ({cfg.track_type})")
+    fig.canvas.manager.set_window_title(f"Stage 6: Wide Circuit + LiDAR + MPCC ({cfg.track_type})")
     gs = GridSpec(1, 2, width_ratios=[1.7, 1.0], figure=fig)
 
     if show_kamm_circle:
@@ -113,14 +113,12 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         ax_map = fig.add_subplot(gs_left[1])
         ax_gg = None
 
-    # Dedicated header axes above the map so HUD text never blocks the legend (and stays blit-safe)
     ax_hud.axis("off")
     hud_text = ax_hud.text(
         0.0, 0.5, "", transform=ax_hud.transAxes, va="center", ha="left",
         family="monospace", fontsize=8.4,
     )
 
-    # Map axes: Occupancy Grid + Walls + Spline (Anti-ICS stop dist in yellow) + LiDAR + Car
     occ_img = ax_map.imshow(
         vis_grid.to_rgb(),
         origin="lower",
@@ -142,6 +140,15 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             [left_wall[-1, 1], right_wall[-1, 1]],
             "-", color="#222222", lw=1.8, alpha=0.75, zorder=2,
         )
+
+    obstacle_patches = []
+    for idx, (ox, oy, r_obs) in enumerate(obstacles):
+        op = Circle(
+            (ox, oy), r_obs, fc="#444444", ec="#111111", lw=1.1, alpha=0.82, zorder=2.5,
+            label="Obstacles" if idx == 0 else None,
+        )
+        ax_map.add_patch(op)
+        obstacle_patches.append(op)
 
     (spline_rest_line,) = ax_map.plot(
         center[:, 0], center[:, 1], "--", color="#7b2cbf", lw=1.6, zorder=3, label="Reference spline"
@@ -180,7 +187,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     map_legend = ax_map.legend(loc="upper right", fontsize=7.5, ncol=2, framealpha=0.88)
     map_legend.set_zorder(9)
 
-    # Right column: Speed (v vs v_theta), Steering Angle, Acceleration + Power Curve
     gs_right = gs[0, 1].subgridspec(3, 1)
     t_end = max(cfg.dt, n_total * cfg.dt)
     ax_v = fig.add_subplot(gs_right[0])
@@ -215,7 +221,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_a.grid(True, alpha=0.3)
     ax_a.legend(loc="lower right", fontsize=8)
 
-    # Optional bottom-left: Live Kamm's Circle (G-G Diagram)
     gg_all_line = None
     gg_trail = None
     gg_dot = None
@@ -239,11 +244,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         ax_gg.set_ylabel("a_long [m/s²]")
         ax_gg.legend(loc="upper right", fontsize=8)
 
-    # Strict bottom-to-top draw order for blitting so overlays & legend stay above `occ_img`
     map_artists = [occ_img, left_wall_line, right_wall_line]
     if cap_wall_line is not None:
         map_artists.append(cap_wall_line)
     map_artists.extend([
+        *obstacle_patches,
         spline_rest_line, spline_brake_line, trail_line, proj_link, horizon_line,
         proj_dot, car_patch, *circle_patches, lidar_hits_plot, map_legend,
     ])
@@ -369,7 +374,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         xr, yr = ref_proj[frame]
         a_long_f = controls[frame, 0]
 
-        # Highlight current Anti-ICS stopping reach [theta, theta + front_reach + d_brake(v)] in yellow
         d_brake = v * cfg.t_delay + (v ** 2) / (2.0 * cfg.a_brake_safe)
         d_stop_reach = cfg.front_reach + d_brake
         th0 = float(theta[frame])
@@ -378,7 +382,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         )
         spline_brake_line.set_data(brk_x, brk_y)
 
-        # Current-tick LiDAR ray intersection points only (not historical)
         hit_mask = lidar_hits[frame]
         if np.any(hit_mask):
             ox, oy = lidar_origins[frame]
@@ -455,12 +458,12 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Stage 5 Live & Resumable LiDAR + MPCC Visualizer")
+    parser = argparse.ArgumentParser(description="Stage 6 Live & Resumable Wide Circuit + LiDAR + MPCC Visualizer")
     parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
     parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
     parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
     parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
-    parser.add_argument("--track", type=str, default=None, help="Track type: blind_loop, dead_end, rectangle, figure8")
+    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, blind_loop, dead_end, rectangle, figure8")
     parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
     parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
     parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel")

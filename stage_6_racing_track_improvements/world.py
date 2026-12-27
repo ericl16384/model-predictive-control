@@ -1,5 +1,6 @@
 """
-Stage 5 2D LiDAR Sensor and Raw Log-Odds Occupancy Grid.
+Stage 6 World & Track Generators (with Asymmetric Variable-Width Profiles and Circular Obstacles),
+2D LiDAR Sensor, and Raw Log-Odds Occupancy Grid.
 Depends only on `config.py`.
 """
 
@@ -8,23 +9,275 @@ import numpy as np
 from config import SimConfig
 
 
+# --- Track Waypoint & Profile Generators ---
+
+def _smooth_bump(s: np.ndarray, s_center: float, half_span: float, length: float, periodic: bool = True) -> np.ndarray:
+    """C1 raised-cosine bump in [0, 1] centered at `s_center` with radius `half_span`."""
+    d = s - s_center
+    if periodic:
+        d = (d + 0.5 * length) % length - 0.5 * length
+    u = np.clip(np.abs(d) / max(half_span, 1e-6), 0.0, 1.0)
+    return 0.5 * (1.0 + np.cos(np.pi * u))
+
+
+def generate_figure8(cfg: SimConfig, n_points: int = 800) -> dict:
+    """Generates closed-loop figure-8 (x, y) waypoints."""
+    t = np.linspace(0.0, 2.0 * np.pi, n_points, endpoint=False)
+    pts = np.column_stack([cfg.fig8_a * np.sin(t), cfg.fig8_b * np.sin(2.0 * t)])
+    return {
+        "waypoints": pts,
+        "periodic": True,
+        "hw_left": np.full(len(pts), cfg.corridor_half_width, dtype=np.float64),
+        "hw_right": np.full(len(pts), cfg.corridor_half_width, dtype=np.float64),
+        "obstacles": np.zeros((0, 3), dtype=np.float64),
+        "start_s": 0.0,
+        "start_lat_offset": -0.8,
+    }
+
+
+def generate_rectangle(cfg: SimConfig, n_points: int = 800) -> dict:
+    """Generates a counter-clockwise rounded rectangle starting on the bottom straight heading East."""
+    a, b = cfg.rect_a, cfg.rect_b
+    r = min(cfg.rect_corner_radius, 0.45 * min(a, b))
+    hx, hy = a / 2.0 - r, b / 2.0 - r
+    n_seg = max(20, n_points // 8)
+    pts = []
+
+    def add_line(p0, p1):
+        u = np.linspace(0.0, 1.0, n_seg, endpoint=False)
+        pts.append(p0 + np.outer(u, p1 - p0))
+
+    def add_arc(cx, cy, ang0, ang1):
+        ang = np.linspace(ang0, ang1, n_seg, endpoint=False)
+        pts.append(np.column_stack([cx + r * np.cos(ang), cy + r * np.sin(ang)]))
+
+    add_line(np.array([-hx, -b / 2.0]), np.array([hx, -b / 2.0]))
+    add_arc(hx, -hy, -np.pi / 2.0, 0.0)
+    add_line(np.array([a / 2.0, -hy]), np.array([a / 2.0, hy]))
+    add_arc(hx, hy, 0.0, np.pi / 2.0)
+    add_line(np.array([hx, b / 2.0]), np.array([-hx, b / 2.0]))
+    add_arc(-hx, hy, np.pi / 2.0, np.pi)
+    add_line(np.array([-a / 2.0, hy]), np.array([-a / 2.0, -hy]))
+    add_arc(-hx, -hy, np.pi, 1.5 * np.pi)
+    arr = np.vstack(pts)
+    return {
+        "waypoints": arr,
+        "periodic": True,
+        "hw_left": np.full(len(arr), cfg.corridor_half_width, dtype=np.float64),
+        "hw_right": np.full(len(arr), cfg.corridor_half_width, dtype=np.float64),
+        "obstacles": np.zeros((0, 3), dtype=np.float64),
+        "start_s": 0.0,
+        "start_lat_offset": -0.8,
+    }
+
+
+def generate_blind_loop(cfg: SimConfig, n_points: int = 1000) -> dict:
+    """
+    Closed loop with tight 90-deg left/right blind corners and a 180-deg blind hairpin
+    after a long straight, forcing Anti-ICS deceleration before Kamm's circle alone.
+    """
+    r90 = 4.5
+    r180 = 6.0
+    n_seg = max(25, n_points // 10)
+    pts = []
+
+    def add_line(p0, p1):
+        u = np.linspace(0.0, 1.0, n_seg, endpoint=False)
+        pts.append(p0 + np.outer(u, p1 - p0))
+
+    def add_arc(cx, cy, radius, ang0, ang1):
+        ang = np.linspace(ang0, ang1, n_seg, endpoint=False)
+        pts.append(np.column_stack([cx + radius * np.cos(ang), cy + radius * np.sin(ang)]))
+
+    add_line(np.array([r90, 0.0]), np.array([42.0, 0.0]))
+    add_arc(42.0, r180, r180, -np.pi / 2.0, np.pi / 2.0)
+    add_line(np.array([42.0, 12.0]), np.array([22.0 + r90, 12.0]))
+    add_arc(22.0 + r90, 12.0 + r90, r90, -np.pi / 2.0, -np.pi)
+    add_line(np.array([22.0, 12.0 + r90]), np.array([22.0, 34.0 - r90]))
+    add_arc(22.0 - r90, 34.0 - r90, r90, 0.0, np.pi / 2.0)
+    add_line(np.array([22.0 - r90, 34.0]), np.array([r90, 34.0]))
+    add_arc(r90, 34.0 - r90, r90, np.pi / 2.0, np.pi)
+    add_line(np.array([0.0, 34.0 - r90]), np.array([0.0, r90]))
+    add_arc(r90, r90, r90, np.pi, 1.5 * np.pi)
+    arr = np.vstack(pts)
+    return {
+        "waypoints": arr,
+        "periodic": True,
+        "hw_left": np.full(len(arr), cfg.corridor_half_width, dtype=np.float64),
+        "hw_right": np.full(len(arr), cfg.corridor_half_width, dtype=np.float64),
+        "obstacles": np.zeros((0, 3), dtype=np.float64),
+        "start_s": 0.0,
+        "start_lat_offset": -0.8,
+    }
+
+
+def generate_dead_end(cfg: SimConfig, n_points: int = 500) -> dict:
+    """Open non-periodic corridor with a 90-deg blind corner ending at a hard wall."""
+    r = 5.0
+    n_seg = max(30, n_points // 3)
+    pts = []
+
+    u = np.linspace(0.0, 1.0, n_seg, endpoint=False)
+    pts.append(np.array([0.0, 0.0]) + np.outer(u, np.array([30.0, 0.0])))
+    ang = np.linspace(-np.pi / 2.0, 0.0, n_seg, endpoint=False)
+    pts.append(np.column_stack([30.0 + r * np.cos(ang), r + r * np.sin(ang)]))
+    u_end = np.linspace(0.0, 1.0, n_seg, endpoint=True)
+    pts.append(np.array([35.0, r]) + np.outer(u_end, np.array([0.0, 20.0])))
+    arr = np.vstack(pts)
+    return {
+        "waypoints": arr,
+        "periodic": False,
+        "hw_left": np.full(len(arr), cfg.corridor_half_width, dtype=np.float64),
+        "hw_right": np.full(len(arr), cfg.corridor_half_width, dtype=np.float64),
+        "obstacles": np.zeros((0, 3), dtype=np.float64),
+        "start_s": 0.0,
+        "start_lat_offset": -0.8,
+    }
+
+
+def generate_wide_circuit(n_points: int = 1600) -> dict:
+    """
+    Stage 6 wide circuit (~15 m nominal width = 3x blind_loop):
+    - Long ~130 m bottom straightaway with car starting 1/3 down (~43 m) to hit top speed (15 m/s).
+    - 180-deg hairpin (R = 12 m centerline -> ~4.5 m inner wall, ~19.5 m outer wall).
+    - Asymmetric variable-width back section with a narrow bottleneck (~4.8 m total width).
+    - Circular obstacles placed off-center in wide sections for LiDAR mapping & future Stage 8 planning.
+    """
+    r_turn = 14.0
+    r_hairpin = 12.0
+    straight_x0 = r_turn
+    straight_x1 = 144.0  # 130 m straightaway
+
+    n_seg = max(40, n_points // 10)
+    pts = []
+
+    def add_line(p0, p1, n_s=n_seg):
+        u = np.linspace(0.0, 1.0, n_s, endpoint=False)
+        pts.append(p0 + np.outer(u, p1 - p0))
+
+    def add_arc(cx, cy, radius, ang0, ang1, n_s=n_seg):
+        ang = np.linspace(ang0, ang1, n_s, endpoint=False)
+        pts.append(np.column_stack([cx + radius * np.cos(ang), cy + radius * np.sin(ang)]))
+
+    # 1. Long bottom straightaway (East, 130 m)
+    add_line(np.array([straight_x0, 0.0]), np.array([straight_x1, 0.0]), n_s=n_seg * 2)
+    # 2. 180-deg hairpin at East end (y: 0 -> 24)
+    add_arc(straight_x1, r_hairpin, r_hairpin, -np.pi / 2.0, np.pi / 2.0, n_s=n_seg * 2)
+    # 3. Return straight heading West toward chicane/infield (x: 144 -> 90)
+    add_line(np.array([straight_x1, 2.0 * r_hairpin]), np.array([90.0 + r_turn, 2.0 * r_hairpin]))
+    # 4. 90-deg right turn heading North
+    add_arc(90.0 + r_turn, 2.0 * r_hairpin + r_turn, r_turn, -np.pi / 2.0, -np.pi)
+    # 5. Short North leg (contains the narrow bottleneck)
+    add_line(np.array([90.0, 2.0 * r_hairpin + r_turn]), np.array([90.0, 74.0 - r_turn]))
+    # 6. 90-deg left turn heading West onto top straight
+    add_arc(90.0 - r_turn, 74.0 - r_turn, r_turn, 0.0, np.pi / 2.0)
+    # 7. Top straight heading West (x: 76 -> 14)
+    add_line(np.array([90.0 - r_turn, 74.0]), np.array([r_turn, 74.0]), n_s=n_seg)
+    # 8. 90-deg left turn heading South
+    add_arc(r_turn, 74.0 - r_turn, r_turn, np.pi / 2.0, np.pi)
+    # 9. West straight heading South (y: 60 -> 14)
+    add_line(np.array([0.0, 74.0 - r_turn]), np.array([0.0, r_turn]), n_s=n_seg)
+    # 10. 90-deg left turn back onto the bottom straightaway
+    add_arc(r_turn, r_turn, r_turn, np.pi, 1.5 * np.pi)
+
+    arr = np.vstack(pts)
+    closed = np.vstack([arr, arr[0]])
+    seg_len = np.hypot(np.diff(closed[:, 0]), np.diff(closed[:, 1]))
+    s_cum = np.concatenate(([0.0], np.cumsum(seg_len[:-1])))
+    total_len = float(np.sum(seg_len))
+
+    # Nominal 7.5 m half-width (15.0 m full width = 3x blind_loop)
+    hw_left = np.full(len(arr), 7.5, dtype=np.float64)
+    hw_right = np.full(len(arr), 7.5, dtype=np.float64)
+
+    # Narrow bottleneck on the North leg (around x=90, y~49 -> s ~ 230 m)
+    narrow_idx = int(np.argmin((arr[:, 0] - 90.0) ** 2 + (arr[:, 1] - 49.0) ** 2))
+    s_narrow = float(s_cum[narrow_idx])
+    bump_narrow = _smooth_bump(s_cum, s_narrow, half_span=18.0, length=total_len, periodic=True)
+    # Taper asymmetrically down to 2.2 m left + 2.6 m right = 4.8 m total width
+    hw_left -= 5.3 * bump_narrow
+    hw_right -= 4.9 * bump_narrow
+
+    # Slight asymmetric widening on the top straightaway for dynamic line variety
+    top_idx = int(np.argmin((arr[:, 0] - 45.0) ** 2 + (arr[:, 1] - 74.0) ** 2))
+    s_top = float(s_cum[top_idx])
+    bump_top = _smooth_bump(s_cum, s_top, half_span=22.0, length=total_len, periodic=True)
+    hw_right += 1.5 * bump_top
+    hw_left -= 1.0 * bump_top
+
+    # Circular obstacles [cx, cy, radius] placed in wide sections (off-center so Stage 6
+    # centerline-bounded MPCC can still navigate cleanly, while ready for Stage 8 D* Lite)
+    obstacles = np.array([
+        [98.0, 4.2, 1.8],    # Bottom straightaway, left of centerline
+        [124.0, 20.0, 2.0],  # Return straight after hairpin, left side
+        [52.0, 77.5, 2.2],   # Top straightaway, outer (right) side
+        [4.0, 38.0, 1.8],    # West straightaway, inner (left) side
+    ], dtype=np.float64)
+
+    return {
+        "waypoints": arr,
+        "periodic": True,
+        "hw_left": hw_left,
+        "hw_right": hw_right,
+        "obstacles": obstacles,
+        "start_s": 130.0 / 3.0,  # 1/3 down the 130 m bottom straightaway
+        "start_lat_offset": 0.0,
+    }
+
+
+def build_track(cfg: SimConfig) -> dict:
+    if cfg.track_type == "wide_circuit":
+        return generate_wide_circuit()
+    if cfg.track_type == "blind_loop":
+        return generate_blind_loop(cfg)
+    if cfg.track_type == "dead_end":
+        return generate_dead_end(cfg)
+    if cfg.track_type == "rectangle":
+        return generate_rectangle(cfg)
+    if cfg.track_type == "figure8":
+        return generate_figure8(cfg)
+    raise ValueError(f"Unknown track_type: {cfg.track_type!r}")
+
+
+def build_wall_segments(track: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Builds (P, Q) endpoint arrays for all corridor wall segments (including dead-end caps)."""
+    left, right = track["left"], track["right"]
+    p_list = [left[:-1], right[:-1]]
+    q_list = [left[1:], right[1:]]
+    if not track["periodic"]:
+        p_list.append(np.array([left[0], left[-1]]))
+        q_list.append(np.array([right[0], right[-1]]))
+    return np.vstack(p_list), np.vstack(q_list)
+
+
+# --- 2D LiDAR Sensor (Wall Segments + Circular Obstacles) ---
+
 class LidarSensor:
     """
-    Vectorized 2D LiDAR raycaster against corridor wall segments.
+    Vectorized 2D LiDAR raycaster against corridor wall segments and circular obstacles.
     Casts `lidar_n_rays` over `lidar_fov_deg` with optional per-ray random angular
     phase jitter within each angular bin for automatic antialiasing.
     """
 
-    def __init__(self, cfg: SimConfig, wall_P: np.ndarray, wall_Q: np.ndarray):
+    def __init__(
+        self,
+        cfg: SimConfig,
+        wall_P: np.ndarray,
+        wall_Q: np.ndarray,
+        obstacles: np.ndarray | None = None,
+    ):
         self.cfg = cfg
         self.wall_P = np.asarray(wall_P, dtype=np.float64)
         self.wall_Q = np.asarray(wall_Q, dtype=np.float64)
         self.wall_S = self.wall_Q - self.wall_P
+        if obstacles is None or len(obstacles) == 0:
+            self.obstacles = np.zeros((0, 3), dtype=np.float64)
+        else:
+            self.obstacles = np.asarray(obstacles, dtype=np.float64).reshape(-1, 3)
 
         self.n_rays = cfg.lidar_n_rays
         fov_rad = np.deg2rad(cfg.lidar_fov_deg)
         self.d_theta = fov_rad / self.n_rays
-        # Place nominal rays at bin centers so +/- 0.5*d_theta jitter covers [-FOV/2, +FOV/2] cleanly
         self.base_angles = np.linspace(
             -0.5 * fov_rad + 0.5 * self.d_theta,
             0.5 * fov_rad - 0.5 * self.d_theta,
@@ -54,8 +307,9 @@ class LidarSensor:
         angles = psi + self.base_angles + jitter
         dx = np.cos(angles)
         dy = np.sin(angles)
+        max_range = self.cfg.lidar_range
 
-        # Ray: origin + t * d (t in (0, max_range]), Segment: wall_P + u * wall_S (u in [0, 1])
+        # 1. Ray vs. wall segments
         qp = self.wall_P - origin
         rxs = dx[:, None] * self.wall_S[None, :, 1] - dy[:, None] * self.wall_S[None, :, 0]
         valid = np.abs(rxs) > 1e-10
@@ -66,11 +320,26 @@ class LidarSensor:
 
         t = qp_x_s[None, :] / safe_rxs
         u = qp_x_r / safe_rxs
-        max_range = self.cfg.lidar_range
         hit_mask = valid & (t > 1e-6) & (t <= max_range) & (u >= 0.0) & (u <= 1.0)
+        min_t = np.min(np.where(hit_mask, t, np.inf), axis=1)
 
-        t_valid = np.where(hit_mask, t, np.inf)
-        min_t = np.min(t_valid, axis=1)
+        # 2. Ray vs. circular obstacles: |origin + t*d - c|^2 = r^2
+        if self.obstacles.shape[0] > 0:
+            oc_x = origin[0] - self.obstacles[:, 0]  # (K,)
+            oc_y = origin[1] - self.obstacles[:, 1]  # (K,)
+            r_obs = self.obstacles[:, 2]             # (K,)
+            # b = d . (origin - c), c_term = |origin - c|^2 - r^2
+            b = dx[:, None] * oc_x[None, :] + dy[:, None] * oc_y[None, :]
+            c_term = (oc_x * oc_x + oc_y * oc_y - r_obs * r_obs)[None, :]
+            disc = b * b - c_term
+            has_hit = disc >= 0.0
+            sqrt_disc = np.sqrt(np.maximum(disc, 0.0))
+            t1 = -b - sqrt_disc
+            t2 = -b + sqrt_disc
+            t_circ = np.where(t1 > 1e-6, t1, np.where(t2 > 1e-6, t2, np.inf))
+            t_circ = np.where(has_hit & (t_circ <= max_range), t_circ, np.inf)
+            min_t = np.minimum(min_t, np.min(t_circ, axis=1))
+
         hits = np.isfinite(min_t)
         ranges = np.where(hits, min_t, max_range)
         endpoints = np.column_stack([origin[0] + ranges * dx, origin[1] + ranges * dy])
@@ -83,6 +352,8 @@ class LidarSensor:
             "endpoints": endpoints,
         }
 
+
+# --- Raw Log-Odds Occupancy Grid ---
 
 class OccupancyGrid:
     """
@@ -100,7 +371,6 @@ class OccupancyGrid:
         self.height = int(height)
         self.log_odds = np.zeros((self.height, self.width), dtype=np.float32)
 
-        # Precompute ray-marching sample distances (half-cell step for Nyquist coverage)
         self._ray_step = 0.5 * self.res
         self._ray_dists = np.arange(0.0, cfg.lidar_range + 1e-9, self._ray_step, dtype=np.float64)
 
@@ -166,7 +436,6 @@ class OccupancyGrid:
         ux = np.where(valid_ray, vec[:, 0] / np.where(valid_ray, ranges, 1.0), 0.0)
         uy = np.where(valid_ray, vec[:, 1] / np.where(valid_ray, ranges, 1.0), 0.0)
 
-        # Free-space samples stop strictly before the hit cell to avoid self-cancellation
         free_limit = np.where(hits, np.maximum(0.0, ranges - 0.75 * self.res), ranges)
         sample_mask = valid_ray[:, None] & (self._ray_dists[None, :] < free_limit[:, None])
 
@@ -243,7 +512,6 @@ class OccupancyGrid:
         if s_samples.size == 0 or s_samples[-1] < max_s - 1e-6:
             s_samples = np.append(s_samples, max_s)
 
-        # Fast vectorized spline centerline & normal interpolation from spline LUT
         s_query = theta + s_samples
         if spline.periodic:
             s_mod = np.mod(s_query, spline.length)
@@ -296,8 +564,7 @@ class OccupancyGrid:
     def to_rgb(self) -> np.ndarray:
         """
         Renders the log-odds grid as an (H, W, 3) uint8 RGB image:
-        - Grayscale base encoding continuous log-odds confidence (unknown=mid-gray,
-          free=brighter, occupied=darker).
+        - Grayscale base encoding continuous log-odds confidence.
         - Green tint on confirmed FREE cells (l <= log_odds_free_thresh).
         - Red tint on confirmed OCCUPIED cells (l >= log_odds_occ_thresh).
         """
@@ -305,7 +572,6 @@ class OccupancyGrid:
         l_min = self.cfg.log_odds_min
         l_max = self.cfg.log_odds_max
 
-        # Smooth grayscale base: l=0 -> 0.62, l=l_min -> 0.95, l=l_max -> 0.15
         gray = np.full(lo.shape, 0.62, dtype=np.float32)
         neg = lo < 0.0
         pos = lo > 0.0
@@ -318,7 +584,6 @@ class OccupancyGrid:
         g = gray.copy()
         b = gray.copy()
 
-        # Tint confirmed FREE cells green (preserving grayscale confidence gradient)
         free_mask = lo <= self.cfg.log_odds_free_thresh
         if np.any(free_mask):
             w_g = 0.28
@@ -326,7 +591,6 @@ class OccupancyGrid:
             g[free_mask] = (1.0 - w_g) * gray[free_mask] + w_g * 0.92
             b[free_mask] = (1.0 - w_g) * gray[free_mask] + w_g * 0.30
 
-        # Tint confirmed OCCUPIED cells red (preserving grayscale confidence gradient)
         occ_mask = lo >= self.cfg.log_odds_occ_thresh
         if np.any(occ_mask):
             w_r = 0.48

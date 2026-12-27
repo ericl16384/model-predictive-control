@@ -1,5 +1,6 @@
 """
-Configuration parameters for Stage 5 LiDAR Log-Odds Occupancy Grid & Unified MPCC simulation.
+Configuration parameters for Stage 6 Wide Circuit, Asymmetric Variable-Width Splines,
+Circular Obstacles, LiDAR Log-Odds Occupancy Grid & Unified MPCC simulation.
 """
 
 from dataclasses import dataclass
@@ -8,8 +9,8 @@ import numpy as np
 
 @dataclass
 class SimConfig:
-    # Track selection: "blind_loop", "dead_end", "rectangle", "figure8"
-    track_type: str = "blind_loop"
+    # Track selection: "wide_circuit", "blind_loop", "dead_end", "rectangle", "figure8"
+    track_type: str = "wide_circuit"
 
     # Vehicle & physics parameters
     wheelbase: float = 2.5                     # [m]
@@ -26,7 +27,7 @@ class SimConfig:
     # MPC parameters
     dt: float = 0.1                            # [s]
     horizon: int = 25                          # [steps] (2.5 s lookahead)
-    sim_duration: float = 25.0                 # [s]
+    sim_duration: float = 35.0                 # [s]
 
     # Reference path & corridor parameters
     fig8_a: float = 12.0                       # [m]
@@ -34,7 +35,7 @@ class SimConfig:
     rect_a: float = 40.0                       # [m]
     rect_b: float = 10.0                       # [m]
     rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
-    corridor_half_width: float = 2.5           # [m] real wall half-width (drawn in visualize.py)
+    corridor_half_width: float = 2.5           # [m] default scalar half-width for uniform tracks
 
     # 3-circle footprint enclosing 3.2 m x 1.6 m body (x in [-0.4, 2.8] from rear axle)
     circle_offsets: tuple[float, ...] = (0.1333, 1.2, 2.2667)  # [m] along chassis centerline
@@ -46,15 +47,15 @@ class SimConfig:
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
 
     # Stage 4: Anti-ICS & Failsafe parameters
-    vis_range: float = 25.0                    # [m] nominal sensor range reference
+    vis_range: float = 50.0                    # [m] nominal sensor range reference
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
 
-    # Stage 5: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
+    # Stage 5/6: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
     lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
     lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
-    lidar_range: float = 25.0                  # [m] max LiDAR range
+    lidar_range: float = 50.0                  # [m] max LiDAR range (50 m for Lap 1 top speed)
     lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
     lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
     lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)

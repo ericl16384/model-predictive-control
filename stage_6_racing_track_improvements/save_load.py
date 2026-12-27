@@ -54,7 +54,7 @@ def save_checkpoint(
     n_completed: int,
     resume_state: dict,
 ) -> None:
-    """Atomically saves simulation logs (including per-step LiDAR scans) and resume state to `.npz`."""
+    """Atomically saves simulation logs (including per-step LiDAR scans & obstacles) to `.npz`."""
     path = Path(filepath)
     if path.suffix != ".npz":
         path = path.with_suffix(".npz")
@@ -62,6 +62,10 @@ def save_checkpoint(
     tmp_path = path.with_name(path.name + ".tmp")
 
     ws = resume_state.get("mpc_warm_start") or {}
+    obstacles = track.get("obstacles")
+    if obstacles is None or len(obstacles) == 0:
+        obstacles = np.zeros((0, 3), dtype=np.float64)
+
     payload = {
         "cfg_json": np.array(config_to_json(cfg)),
         "n_completed": np.array(n_completed, dtype=np.int64),
@@ -70,6 +74,7 @@ def save_checkpoint(
         "track_center": track["center"],
         "track_left": track["left"],
         "track_right": track["right"],
+        "track_obstacles": np.asarray(obstacles, dtype=np.float64).reshape(-1, 3),
         # Completed time-series logs
         "states": logs["states"][: n_completed + 1],
         "controls": logs["controls"][:n_completed],
@@ -91,7 +96,7 @@ def save_checkpoint(
         "s_ics": logs["s_ics"][:n_completed],
         "failsafe_mode": logs["failsafe_mode"][:n_completed],
         "converged": logs["converged"][:n_completed],
-        # Stage 5: per-step LiDAR scans & mapped area telemetry
+        # Stage 5+: per-step LiDAR scans & mapped area telemetry
         "lidar_origins": logs["lidar_origins"][:n_completed],
         "lidar_angles": logs["lidar_angles"][:n_completed],
         "lidar_ranges": logs["lidar_ranges"][:n_completed],
@@ -129,10 +134,16 @@ def load_checkpoint(filepath: str | Path) -> dict:
         cfg = config_from_json(str(d["cfg_json"].item()))
         n_completed = int(d["n_completed"].item())
         periodic = bool(d["periodic"].item())
+        obstacles = (
+            np.array(d["track_obstacles"], dtype=np.float64).reshape(-1, 3)
+            if "track_obstacles" in d
+            else np.zeros((0, 3), dtype=np.float64)
+        )
         track = {
             "center": np.array(d["track_center"]),
             "left": np.array(d["track_left"]),
             "right": np.array(d["track_right"]),
+            "obstacles": obstacles,
             "periodic": periodic,
         }
         logs = {
@@ -241,7 +252,6 @@ class LiveSimBuffer:
         self.failsafe_mode = np.zeros(n_steps, dtype=int)
         self.converged = np.zeros(n_steps, dtype=bool)
 
-        # Stage 5 LiDAR & mapping logs
         self.lidar_origins = np.zeros((n_steps, 2), dtype=np.float64)
         self.lidar_angles = np.zeros((n_steps, cfg.lidar_n_rays), dtype=np.float32)
         self.lidar_ranges = np.zeros((n_steps, cfg.lidar_n_rays), dtype=np.float32)

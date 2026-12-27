@@ -1,6 +1,6 @@
 """
-Stage 4 Unified Always-Feasible Cartesian MPCC Solver, Reference Spline (Periodic & Open),
-and Kinematic RK4 Integrator.
+Stage 6 Unified Always-Feasible Cartesian MPCC Solver, Asymmetric Variable-Width
+Reference Spline (Periodic & Open), and Kinematic RK4 Integrator.
 Depends on `config.py`.
 """
 
@@ -37,26 +37,43 @@ def build_rk4_integrator(wheelbase: float, dt: float) -> ca.Function:
 
 class ReferenceSpline:
     """
-    Arc-length-parameterized C2 cubic B-spline for Cartesian MPCC.
-    Supports both periodic closed loops (tiled knots across seam) and non-periodic
-    open/dead-end tracks (clamped projection with tangent-extrapolated spline padding).
+    Arc-length-parameterized C2 cubic B-spline for Cartesian MPCC with independent
+    left and right corridor half-width profiles (`hw_left(s)`, `hw_right(s)`).
+    Supports both periodic closed loops and non-periodic open/dead-end tracks.
     """
 
     def __init__(
         self,
         waypoints_xy: np.ndarray,
-        n_knots: int = 200,
+        hw_left: float | np.ndarray = 2.5,
+        hw_right: float | np.ndarray = 2.5,
+        n_knots: int = 240,
         pad_back: float = 10.0,
         pad_fwd: float = 60.0,
-        n_lookup: int = 2000,
+        n_lookup: int = 2400,
         periodic: bool = True,
     ):
         self.periodic = periodic
 
+        hw_l_in = (
+            np.full(len(waypoints_xy), float(hw_left), dtype=np.float64)
+            if np.ndim(hw_left) == 0
+            else np.asarray(hw_left, dtype=np.float64)
+        )
+        hw_r_in = (
+            np.full(len(waypoints_xy), float(hw_right), dtype=np.float64)
+            if np.ndim(hw_right) == 0
+            else np.asarray(hw_right, dtype=np.float64)
+        )
+
         if self.periodic:
             pts = np.vstack([waypoints_xy, waypoints_xy[0]])
+            hw_l_pts = np.append(hw_l_in, hw_l_in[0])
+            hw_r_pts = np.append(hw_r_in, hw_r_in[0])
         else:
             pts = waypoints_xy
+            hw_l_pts = hw_l_in
+            hw_r_pts = hw_r_in
 
         seg_len = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
         s_cum = np.concatenate(([0.0], np.cumsum(seg_len)))
@@ -67,6 +84,8 @@ class ReferenceSpline:
             s_u = np.linspace(0.0, self.length, n_knots, endpoint=False)
             x_u = np.interp(s_u, s_cum, pts[:, 0])
             y_u = np.interp(s_u, s_cum, pts[:, 1])
+            hl_u = np.interp(s_u, s_cum, hw_l_pts)
+            hr_u = np.interp(s_u, s_cum, hw_r_pts)
 
             n_back = int(np.ceil(pad_back / self.ds))
             n_fwd = int(np.ceil(pad_fwd / self.ds))
@@ -74,11 +93,15 @@ class ReferenceSpline:
             s_ext = idx * self.ds
             x_ext = x_u[idx % n_knots]
             y_ext = y_u[idx % n_knots]
+            hl_ext = hl_u[idx % n_knots]
+            hr_ext = hr_u[idx % n_knots]
         else:
             self.ds = self.length / (n_knots - 1)
             s_u = np.linspace(0.0, self.length, n_knots, endpoint=True)
             x_u = np.interp(s_u, s_cum, pts[:, 0])
             y_u = np.interp(s_u, s_cum, pts[:, 1])
+            hl_u = np.interp(s_u, s_cum, hw_l_pts)
+            hr_u = np.interp(s_u, s_cum, hw_r_pts)
 
             t0 = np.array([x_u[1] - x_u[0], y_u[1] - y_u[0]])
             t0 /= np.hypot(t0[0], t0[1]) + 1e-12
@@ -93,9 +116,13 @@ class ReferenceSpline:
             s_ext = np.concatenate([back_steps, s_u, self.length + fwd_steps])
             x_ext = np.concatenate([x_u[0] + back_steps * t0[0], x_u, x_u[-1] + fwd_steps * t1[0]])
             y_ext = np.concatenate([y_u[0] + back_steps * t0[1], y_u, y_u[-1] + fwd_steps * t1[1]])
+            hl_ext = np.concatenate([np.full(n_back, hl_u[0]), hl_u, np.full(n_fwd, hl_u[-1])])
+            hr_ext = np.concatenate([np.full(n_back, hr_u[0]), hr_u, np.full(n_fwd, hr_u[-1])])
 
         self.x_fn = ca.interpolant("x_ref", "bspline", [s_ext], x_ext)
         self.y_fn = ca.interpolant("y_ref", "bspline", [s_ext], y_ext)
+        self.hw_left_fn = ca.interpolant("hw_left_ref", "bspline", [s_ext], hl_ext)
+        self.hw_right_fn = ca.interpolant("hw_right_ref", "bspline", [s_ext], hr_ext)
 
         s_sym = ca.MX.sym("s")
         self.dx_fn = ca.Function("dx_ref", [s_sym], [ca.jacobian(self.x_fn(s_sym), s_sym)])
@@ -105,6 +132,8 @@ class ReferenceSpline:
         self._ds_lut = self.length / (n_lookup if self.periodic else (n_lookup - 1))
         self._x_lut = np.array([float(self.x_fn(s)) for s in self._s_lut])
         self._y_lut = np.array([float(self.y_fn(s)) for s in self._s_lut])
+        self._hw_left_lut = np.array([float(self.hw_left_fn(s)) for s in self._s_lut])
+        self._hw_right_lut = np.array([float(self.hw_right_fn(s)) for s in self._s_lut])
         dx_lut = np.array([float(self.dx_fn(s)) for s in self._s_lut])
         dy_lut = np.array([float(self.dy_fn(s)) for s in self._s_lut])
         norm = np.hypot(dx_lut, dy_lut) + 1e-12
@@ -153,26 +182,38 @@ class ReferenceSpline:
             return float(s_proj % self.length)
         return float(np.clip(s_proj, 0.0, self.length))
 
-    def sample_track(self, half_width: float, n_pts: int = 400) -> dict[str, np.ndarray | bool]:
-        """Samples centerline and left/right corridor walls for plotting and LOS raycasting."""
+    def sample_track(
+        self,
+        obstacles: np.ndarray | None = None,
+        n_pts: int = 500,
+    ) -> dict[str, np.ndarray | bool]:
+        """Samples centerline and asymmetric left/right corridor walls for plotting and raycasting."""
         idx = np.linspace(0, len(self._s_lut) - 1, n_pts, dtype=int)
         if self.periodic:
             idx = np.append(idx, idx[0])
         xc, yc = self._x_lut[idx], self._y_lut[idx]
         nx, ny = -self._ty_lut[idx], self._tx_lut[idx]
+        hl = self._hw_left_lut[idx]
+        hr = self._hw_right_lut[idx]
+        obs = (
+            np.zeros((0, 3), dtype=np.float64)
+            if obstacles is None or len(obstacles) == 0
+            else np.asarray(obstacles, dtype=np.float64).reshape(-1, 3)
+        )
         return {
             "center": np.column_stack([xc, yc]),
-            "left": np.column_stack([xc + half_width * nx, yc + half_width * ny]),
-            "right": np.column_stack([xc - half_width * nx, yc - half_width * ny]),
+            "left": np.column_stack([xc + hl * nx, yc + hl * ny]),
+            "right": np.column_stack([xc - hr * nx, yc - hr * ny]),
+            "obstacles": obs,
             "periodic": self.periodic,
         }
 
 
 class KinematicMPCC:
     """
-    Stage 4 Unified Always-Feasible Cartesian MPCC:
+    Stage 6 Unified Always-Feasible Cartesian MPCC with asymmetric variable-width walls:
     - Hard dynamics, initial state, actuator/state box bounds, and motor power curve.
-    - Soft 3-circle corridor walls (exact L1 + kinetic-energy impact penalty).
+    - Soft 3-circle asymmetric corridor walls (exact L1 + kinetic-energy impact penalty).
     - Soft delay-adjusted terminal Anti-ICS braking envelope (exact L1 penalty).
     - Soft Kamm's friction circle.
     """
@@ -199,7 +240,7 @@ class KinematicMPCC:
         self.P_theta_frontier = self.opti.parameter(1)
 
         a_fric_sq = (cfg.mu * cfg.g) ** 2
-        w_eff = cfg.effective_corridor_half_width
+        pad_total = cfg.circle_radius + cfg.wall_hard_pad
         n_circles = len(cfg.circle_offsets)
 
         def contouring_terms(x_k, theta_k):
@@ -213,15 +254,16 @@ class KinematicMPCC:
 
             ex = x_k[0] - xr
             ey = x_k[1] - yr
+            # Note: e_c > 0 is to the RIGHT of the spline; e_c < 0 is to the LEFT.
             e_c = sin_phi * ex - cos_phi * ey
             e_l = -cos_phi * ex - sin_phi * ey
             e_psi = 1.0 - (ca.cos(x_k[2]) * cos_phi + ca.sin(x_k[2]) * sin_phi)
             return e_c, e_l, e_psi
 
-        def circle_lateral_errors(x_k, theta_k):
+        def circle_wall_terms(x_k, theta_k):
             cos_psi = ca.cos(x_k[2])
             sin_psi = ca.sin(x_k[2])
-            e_c_list = []
+            terms = []
             for d_j in cfg.circle_offsets:
                 cx = x_k[0] + d_j * cos_psi
                 cy = x_k[1] + d_j * sin_psi
@@ -232,20 +274,21 @@ class KinematicMPCC:
                 dy_j = spline.dy_fn(th_j)
                 norm_j = ca.sqrt(dx_j**2 + dy_j**2 + 1e-12)
                 e_c_j = (dy_j / norm_j) * (cx - xr_j) - (dx_j / norm_j) * (cy - yr_j)
-                e_c_list.append(e_c_j)
-            return e_c_list
+                w_eff_l = spline.hw_left_fn(th_j) - pad_total
+                w_eff_r = spline.hw_right_fn(th_j) - pad_total
+                terms.append((e_c_j, w_eff_l, w_eff_r))
+            return terms
 
-        def wall_cushion(e_c, v):
+        def wall_cushion(e_c, w_eff_l, w_eff_r, v):
             d_margin = cfg.wall_margin_base + cfg.wall_margin_tau * v
-            safe_limit = w_eff - d_margin
-            pen_left = ca.fmax(0.0, e_c - safe_limit) / d_margin
-            pen_right = ca.fmax(0.0, -e_c - safe_limit) / d_margin
-            return cfg.w_wall * (pen_left**3 + pen_right**3)
+            pen_right = ca.fmax(0.0, e_c - (w_eff_r - d_margin)) / d_margin
+            pen_left = ca.fmax(0.0, -e_c - (w_eff_l - d_margin)) / d_margin
+            return cfg.w_wall * (pen_right**3 + pen_left**3)
 
         cost = 0
         for k in range(self.N):
             e_c_k, e_l_k, e_psi_k = contouring_terms(self.X[:, k], self.Theta[k])
-            circle_ecs_k = circle_lateral_errors(self.X[:, k], self.Theta[k])
+            circle_terms_k = circle_wall_terms(self.X[:, k], self.Theta[k])
 
             a_k = self.U[0, k]
             delta_dot_k = self.U[1, k]
@@ -253,7 +296,10 @@ class KinematicMPCC:
             a_prev = self.P_a_prev if k == 0 else self.U[0, k - 1]
             vt_prev = self.P_v_theta_prev if k == 0 else self.V_theta[k - 1]
 
-            cushion_k = sum(wall_cushion(ec_j, self.X[3, k]) for ec_j in circle_ecs_k) / n_circles
+            cushion_k = (
+                sum(wall_cushion(ec_j, wl_j, wr_j, self.X[3, k]) for ec_j, wl_j, wr_j in circle_terms_k)
+                / n_circles
+            )
 
             cost += (
                 cfg.w_c * (e_c_k**2)
@@ -271,9 +317,9 @@ class KinematicMPCC:
 
             if k >= 1:
                 s_w = self.S_wall[k - 1]
-                for ec_j in circle_ecs_k:
-                    self.opti.subject_to(ec_j <= w_eff + s_w)
-                    self.opti.subject_to(-ec_j <= w_eff + s_w)
+                for ec_j, wl_j, wr_j in circle_terms_k:
+                    self.opti.subject_to(ec_j <= wr_j + s_w)
+                    self.opti.subject_to(-ec_j <= wl_j + s_w)
                 cost += cfg.w_wall_lin * s_w + cfg.w_imp * s_w * (self.X[3, k] ** 2)
 
             a_lat_k = (self.X[3, k] ** 2) * ca.tan(self.X[4, k]) / cfg.wheelbase
@@ -281,12 +327,15 @@ class KinematicMPCC:
             self.opti.subject_to(a_k * (self.X[3, k] + 0.1) <= cfg.power_to_mass)
 
         e_c_N, e_l_N, e_psi_N = contouring_terms(self.X[:, self.N], self.Theta[self.N])
-        circle_ecs_N = circle_lateral_errors(self.X[:, self.N], self.Theta[self.N])
-        cushion_N = sum(wall_cushion(ec_j, self.X[3, self.N]) for ec_j in circle_ecs_N) / n_circles
+        circle_terms_N = circle_wall_terms(self.X[:, self.N], self.Theta[self.N])
+        cushion_N = (
+            sum(wall_cushion(ec_j, wl_j, wr_j, self.X[3, self.N]) for ec_j, wl_j, wr_j in circle_terms_N)
+            / n_circles
+        )
         s_w_N = self.S_wall[self.N - 1]
-        for ec_j in circle_ecs_N:
-            self.opti.subject_to(ec_j <= w_eff + s_w_N)
-            self.opti.subject_to(-ec_j <= w_eff + s_w_N)
+        for ec_j, wl_j, wr_j in circle_terms_N:
+            self.opti.subject_to(ec_j <= wr_j + s_w_N)
+            self.opti.subject_to(-ec_j <= wl_j + s_w_N)
 
         v_N = self.X[3, self.N]
         d_visible_N = self.P_theta_frontier - (self.Theta[self.N] + cfg.front_reach)
