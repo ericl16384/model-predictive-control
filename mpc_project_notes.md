@@ -83,6 +83,10 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 - **Remaining Decisions:**
   - Frontier/goal-selection policy for path planning (Stage 6).
   - What is the mathematical proof that eliminates the possibility of an ICS when using `d_visible`, assuming accurate kinematics?
+- **Stage 5 Known Limitations (Intentionally Deferred to Stage 6):**
+  - *Horizon-End-Only Braking Gap:* Enforcing the delay-adjusted braking constraint only at $k = N$ lets the MPC rely on zero-delay maximum braking (`max_brake`) over $k = 0 \dots N$ to satisfy the terminal check. As a result, the **current-state** conservative stopping distance ($k = 0$, shown as the yellow spline segment) can extend past $\theta_{\text{frontier}}$ into unknown space—if a failsafe triggered at that instant, the car would overshoot the known-free region.
+  - *1D Spline-Locked Braking & Curvature/Steering Blindness:* The scalar formula $v t_{\text{delay}} + \frac{v^2}{2 a_{\text{brake,safe}}} \le d_{\text{visible}}$ treats braking as purely 1D along the centerline and ignores both lateral grip consumption (Kamm's circle) and kinematic steering limits ($R_{\min} = L / \tan\delta_{\max}$). If the reference spline is faulty, jagged, or tighter than the car's turning/friction envelope, the vehicle can still crash because it cannot steer hard enough while simultaneously decelerating—even when $d_{\text{visible}}$ appears sufficient.
+  - *Resolution (Stage 6):* Both limitations are resolved together in Stage 6 by replacing the scalar terminal constraint with the curvature- and Kamm-aware backward-integrated safe speed envelope $v_{\text{cap}}(\theta_k)$ enforced across **all horizon knots $k = 1 \dots N$**, paired with tighter terminal alignment bounds ($e_{c,N}, e_{\psi,N}$) and Safe Flight Corridors.
 
 #### Tech Stack
 - **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50--100 Hz real-time execution.
