@@ -39,9 +39,10 @@ def _split_horizon_by_limit(
     cfg: SimConfig,
 ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
     """
-    Splits the N predicted MPC segments into (friction_limited, power_limited, other)
-    NaN-separated (xs, ys) polylines.
-    Reconstructs exact piecewise-constant a_long_k = (v_{k+1} - v_k) / dt from X_pred.
+    Splits the N predicted MPC segments into:
+    - Red:    max friction + braking (a_long < 0)
+    - Yellow: max friction + engine-driven acceleration (a_long > 0)
+    - Orange: other
     """
     px = X_pred[0]
     py = X_pred[1]
@@ -53,9 +54,10 @@ def _split_horizon_by_limit(
     a_tot = np.hypot(a_long, a_lat)
     a_fric = cfg.mu * cfg.g
 
-    is_fric = a_tot >= 0.99 * a_fric
-    is_power = (~is_fric) & (a_long > 0.0) & (a_long * (v[:-1] + 0.1) >= 0.99 * cfg.power_to_mass)
-    is_other = (~is_fric) & (~is_power)
+    at_fric = a_tot >= 0.99 * a_fric
+    is_fric_brake = at_fric & (a_long < 0.0)
+    is_fric_accel = at_fric & (a_long > 0.0)
+    is_other = (~is_fric_brake) & (~is_fric_accel)
 
     def build_xy(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         idx = np.nonzero(mask)[0]
@@ -70,7 +72,7 @@ def _split_horizon_by_limit(
         ys[1::3] = py[idx + 1]
         return xs, ys
 
-    return build_xy(is_fric), build_xy(is_power), build_xy(is_other)
+    return build_xy(is_fric_brake), build_xy(is_fric_accel), build_xy(is_other)
 
 
 def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False) -> None:
@@ -156,15 +158,16 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     (spline_rest_line,) = ax_map.plot(
         center[:, 0], center[:, 1], ":", color="#7b2cbf", lw=1.2, alpha=0.45, zorder=4.5, label="Reference spline"
     )
-    (proj_link,) = ax_map.plot([], [], ":", color="magenta", lw=1.0, zorder=4.7)
+    (proj_link,) = ax_map.plot(
+        [], [], ":", color="magenta", lw=1.0, zorder=4.7, label="Spline projection"
+    )
 
-    # Solved MPC horizon: little black discretization dots underneath the limiting-factor colored segments
+    # Solved MPC horizon: large black discretization dots under lw=1.0 color-coded segments
     (horizon_dots_line,) = ax_map.plot([], [], "o", color="black", ms=3.0, mew=0, zorder=4.8)
-    (horizon_free_line,) = ax_map.plot([], [], "-", color="#ffd700", lw=2.0, zorder=5.0, label="MPC: other")
-    (horizon_power_line,) = ax_map.plot([], [], "-", color="#ff7f0e", lw=2.0, zorder=5.0, label="MPC: power")
-    (horizon_fric_line,) = ax_map.plot([], [], "-", color="#d62728", lw=2.0, zorder=5.0, label="MPC: friction")
+    (horizon_other_line,) = ax_map.plot([], [], "-", color="#ff7f0e", lw=1.5, zorder=5.0, label="MPC: other")
+    (horizon_accel_line,) = ax_map.plot([], [], "-", color="#ffd700", lw=1.5, zorder=5.0, label="MPC: fric+accel")
+    (horizon_brake_line,) = ax_map.plot([], [], "-", color="#d62728", lw=1.5, zorder=5.0, label="MPC: fric+brake")
 
-    (proj_dot,) = ax_map.plot([], [], "o", color="magenta", ms=4, zorder=6.0)
     (lidar_hits_plot,) = ax_map.plot([], [], ".", color="#ff1a1a", ms=3.2, mew=0, zorder=7.5, label="LiDAR hits")
 
     car_patch = Polygon(car_polygon_points(*init_pose), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=6.0)
@@ -207,7 +210,15 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_v.grid(True, alpha=0.3)
     ax_v.legend(loc="lower right", fontsize=8)
 
-    ax_delta = fig.add_subplot(gs_right[1], sharex=ax_v)
+    ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
+    (a_line,) = ax_a.plot([], [], color="#d62728", lw=1.5, label="a_long")
+    (power_line,) = ax_a.plot([], [], color="purple", ls="--", lw=1.0, label="power limit")
+    ax_a.axhline(0.0, color="gray", ls=":", lw=1.0)
+    ax_a.axhline(cfg.max_brake, color="red", ls=":", lw=1.0)
+    cursor_a = ax_a.axvline(0, color="red", lw=1.0)
+    ax_a.set_ylim(cfg.max_brake * 1.15, cfg.max_accel * 1.15)
+
+    ax_delta = fig.add_subplot(gs_right[2], sharex=ax_v)
     (steer_line,) = ax_delta.plot([], [], color="#2ca02c", lw=1.5, label="delta")
     ax_delta.axhline(0.0, color="gray", ls=":", lw=1.0)
     ax_delta.axhline(max_steer_deg, color="red", ls=":", lw=1.0)
@@ -218,12 +229,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
-    ax_a = fig.add_subplot(gs_right[2], sharex=ax_v)
-    (a_line,) = ax_a.plot([], [], color="#d62728", lw=1.5, label="a_long")
-    (power_line,) = ax_a.plot([], [], color="purple", ls="--", lw=1.0, label="power limit")
-    ax_a.axhline(cfg.max_brake, color="red", ls=":", lw=1.0)
-    cursor_a = ax_a.axvline(0, color="red", lw=1.0)
-    ax_a.set_ylim(cfg.max_brake * 1.15, cfg.max_accel * 1.15)
     ax_a.set_ylabel("Accel [m/s²]")
     ax_a.set_xlabel("Time [s]")
     ax_a.grid(True, alpha=0.3)
@@ -263,10 +268,9 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         spline_rest_line,
         proj_link,
         horizon_dots_line,
-        horizon_free_line,
-        horizon_power_line,
-        horizon_fric_line,
-        proj_dot,
+        horizon_other_line,
+        horizon_accel_line,
+        horizon_brake_line,
         car_patch,
         *circle_patches,
         lidar_hits_plot,
@@ -411,15 +415,14 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
         trail_line.set_data(states[: frame + 1, 0], states[: frame + 1, 1])
 
-        # MPC horizon: black discretization dots under limiting-factor colored segments
+        # MPC horizon: black discretization dots under color-coded segments
         X_pred_f = preds[frame]
         horizon_dots_line.set_data(X_pred_f[0, :], X_pred_f[1, :])
-        (fx, fy), (px_seg, py_seg), (ox_seg, oy_seg) = _split_horizon_by_limit(X_pred_f, cfg)
-        horizon_fric_line.set_data(fx, fy)
-        horizon_power_line.set_data(px_seg, py_seg)
-        horizon_free_line.set_data(ox_seg, oy_seg)
+        (bx, by), (ax_seg, ay_seg), (ox_seg, oy_seg) = _split_horizon_by_limit(X_pred_f, cfg)
+        horizon_brake_line.set_data(bx, by)
+        horizon_accel_line.set_data(ax_seg, ay_seg)
+        horizon_other_line.set_data(ox_seg, oy_seg)
 
-        proj_dot.set_data([xr], [yr])
         proj_link.set_data([x, xr], [y, yr])
 
         t_now = t_all[frame]
