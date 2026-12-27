@@ -1,7 +1,7 @@
 """
 Stage 5 Visualization: Live-Streaming & Playback 2D Track + Log-Odds Occupancy Grid
 (Grayscale with Green Free / Red Blocked Tints) + Current LiDAR Intersections +
-Two-Color Known-Free / Remaining Spline + 3-Circle Footprint + MPCC Horizon, Telemetry,
+Anti-ICS Stopping Distance on Spline + 3-Circle Footprint + MPCC Horizon, Telemetry,
 and optional Kamm's Circle.
 Depends on `config.py`, `world.py`, `sim.py`, and `save_load.py`.
 """
@@ -100,10 +100,27 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
     fig = plt.figure(figsize=(14, 8), layout="constrained")
     fig.canvas.manager.set_window_title(f"Stage 5: LiDAR Log-Odds Grid + MPCC ({cfg.track_type})")
-    gs = GridSpec(6, 2, width_ratios=[1.7, 1.0], figure=fig)
+    gs = GridSpec(1, 2, width_ratios=[1.7, 1.0], figure=fig)
 
-    # Left column: Occupancy Grid + Walls + Two-Color Spline + Current LiDAR Hits + 3-Circle Footprint
-    ax_map = fig.add_subplot(gs[0:3, 0] if show_kamm_circle else gs[:, 0])
+    if show_kamm_circle:
+        gs_left = gs[0, 0].subgridspec(3, 1, height_ratios=[0.11, 1.0, 0.72])
+        ax_hud = fig.add_subplot(gs_left[0])
+        ax_map = fig.add_subplot(gs_left[1])
+        ax_gg = fig.add_subplot(gs_left[2])
+    else:
+        gs_left = gs[0, 0].subgridspec(2, 1, height_ratios=[0.075, 1.0])
+        ax_hud = fig.add_subplot(gs_left[0])
+        ax_map = fig.add_subplot(gs_left[1])
+        ax_gg = None
+
+    # Dedicated header axes above the map so HUD text never blocks the legend (and stays blit-safe)
+    ax_hud.axis("off")
+    hud_text = ax_hud.text(
+        0.0, 0.5, "", transform=ax_hud.transAxes, va="center", ha="left",
+        family="monospace", fontsize=8.4,
+    )
+
+    # Map axes: Occupancy Grid + Walls + Spline (Anti-ICS stop dist in yellow) + LiDAR + Car
     occ_img = ax_map.imshow(
         vis_grid.to_rgb(),
         origin="lower",
@@ -112,7 +129,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         zorder=1,
     )
 
-    # All map overlays placed in `all_artists` so blitting draws them on top of `occ_img`
     (left_wall_line,) = ax_map.plot(
         left_wall[:, 0], left_wall[:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls"
     )
@@ -128,10 +144,10 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         )
 
     (spline_rest_line,) = ax_map.plot(
-        center[:, 0], center[:, 1], "--", color="#7b2cbf", lw=1.6, zorder=3, label="Spline (beyond frontier)"
+        center[:, 0], center[:, 1], "--", color="#7b2cbf", lw=1.6, zorder=3, label="Reference spline"
     )
-    (spline_vis_line,) = ax_map.plot(
-        [], [], "-", color="#ffd700", lw=2.6, zorder=3.5, label="Known-free spline"
+    (spline_brake_line,) = ax_map.plot(
+        [], [], "-", color="#ffd700", lw=2.8, zorder=3.5, label="Min braking dist"
     )
     (trail_line,) = ax_map.plot([], [], "-", color="#1f77b4", lw=2.0, zorder=4, label="Driven")
     (horizon_line,) = ax_map.plot([], [], "-o", color="#ff7f0e", lw=2.0, ms=3, zorder=5, label="MPCC horizon")
@@ -163,15 +179,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_map.set_ylabel("y [m]")
     map_legend = ax_map.legend(loc="upper right", fontsize=7.5, ncol=2, framealpha=0.88)
     map_legend.set_zorder(9)
-    hud_text = ax_map.text(
-        0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=8.0,
-        bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="none", alpha=0.82),
-        zorder=9,
-    )
 
     # Right column: Speed (v vs v_theta), Steering Angle, Acceleration + Power Curve
+    gs_right = gs[0, 1].subgridspec(3, 1)
     t_end = max(cfg.dt, n_total * cfg.dt)
-    ax_v = fig.add_subplot(gs[0:2, 1])
+    ax_v = fig.add_subplot(gs_right[0])
     (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=1.5, label="v")
     (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=1.3, label="v_theta")
     cursor_v = ax_v.axvline(0, color="red", lw=1.0)
@@ -182,7 +194,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_v.grid(True, alpha=0.3)
     ax_v.legend(loc="lower right", fontsize=8)
 
-    ax_delta = fig.add_subplot(gs[2:4, 1], sharex=ax_v)
+    ax_delta = fig.add_subplot(gs_right[1], sharex=ax_v)
     (steer_line,) = ax_delta.plot([], [], color="#2ca02c", lw=1.5, label="delta")
     ax_delta.axhline(max_steer_deg, color="red", ls=":", lw=1.0)
     ax_delta.axhline(-max_steer_deg, color="red", ls=":", lw=1.0)
@@ -192,7 +204,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
-    ax_a = fig.add_subplot(gs[4:6, 1], sharex=ax_v)
+    ax_a = fig.add_subplot(gs_right[2], sharex=ax_v)
     (a_line,) = ax_a.plot([], [], color="#d62728", lw=1.5, label="a_long")
     (power_line,) = ax_a.plot([], [], color="purple", ls="--", lw=1.0, label="power limit")
     ax_a.axhline(cfg.max_brake, color="red", ls=":", lw=1.0)
@@ -207,8 +219,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     gg_all_line = None
     gg_trail = None
     gg_dot = None
-    if show_kamm_circle:
-        ax_gg = fig.add_subplot(gs[3:5, 0])
+    if show_kamm_circle and ax_gg is not None:
         fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
         ax_gg.add_patch(fric_circle)
         (gg_all_line,) = ax_gg.plot([], [], color="lightgray", lw=0.8, alpha=0.7)
@@ -233,10 +244,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     if cap_wall_line is not None:
         map_artists.append(cap_wall_line)
     map_artists.extend([
-        spline_rest_line, spline_vis_line, trail_line, proj_link, horizon_line,
-        proj_dot, car_patch, *circle_patches, lidar_hits_plot, map_legend, hud_text,
+        spline_rest_line, spline_brake_line, trail_line, proj_link, horizon_line,
+        proj_dot, car_patch, *circle_patches, lidar_hits_plot, map_legend,
     ])
     all_artists = [
+        hud_text,
         *map_artists,
         v_line, vt_line, steer_line, a_line, power_line,
         cursor_v, cursor_delta, cursor_a,
@@ -300,7 +312,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             controls = source.controls
             v_theta = source.v_theta
             theta = source.theta
-            theta_frontier = source.theta_frontier
             progress = source.progress
             ref_proj = source.ref_proj
             preds = source.predictions
@@ -320,7 +331,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             controls = source["controls"]
             v_theta = source["v_theta"]
             theta = source["theta"]
-            theta_frontier = source["theta_frontier"]
             progress = source["progress"]
             ref_proj = source["ref_proj"]
             preds = source["predictions"]
@@ -359,11 +369,14 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         xr, yr = ref_proj[frame]
         a_long_f = controls[frame, 0]
 
-        # Highlight known-free spline segment [theta, theta_frontier] in yellow
-        vis_x, vis_y = _extract_spline_segment(
-            center, s_center, float(theta[frame]), float(theta_frontier[frame]), track_len, periodic
+        # Highlight current Anti-ICS stopping reach [theta, theta + front_reach + d_brake(v)] in yellow
+        d_brake = v * cfg.t_delay + (v ** 2) / (2.0 * cfg.a_brake_safe)
+        d_stop_reach = cfg.front_reach + d_brake
+        th0 = float(theta[frame])
+        brk_x, brk_y = _extract_spline_segment(
+            center, s_center, th0, th0 + d_stop_reach, track_len, periodic
         )
-        spline_vis_line.set_data(vis_x, vis_y)
+        spline_brake_line.set_data(brk_x, brk_y)
 
         # Current-tick LiDAR ray intersection points only (not historical)
         hit_mask = lidar_hits[frame]
@@ -405,7 +418,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         if play["paused"]:
             gen_tag += " [PAUSED]"
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | frontier = {d_visible[frame]:4.1f} m{gen_tag}\n"
+            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | stop/frontier = {d_stop_reach:4.1f}/{d_visible[frame]:4.1f} m{gen_tag}\n"
             f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | "
             f"free = {mapped_free_area[frame]:5.0f} m² | mode = {fs_label} | solve = {solve_ms[frame]:4.1f} ms"
         )
