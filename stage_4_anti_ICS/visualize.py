@@ -6,6 +6,7 @@ Depends on `config.py`, `sim.py`, and `save_load.py`.
 
 import argparse
 import itertools
+import signal
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
@@ -152,7 +153,28 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         ax_gg.set_ylabel("a_long [m/s²]")
         ax_gg.legend(loc="upper right", fontsize=8)
 
+    # Collect dynamic artists, mark animated before initial draw, and freeze layout for fast blitting
+    all_artists = [
+        car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
+        proj_dot, proj_link, v_line, vt_line, steer_line, a_line, power_line,
+        cursor_v, cursor_delta, cursor_a, hud_text,
+    ]
+    if show_kamm_circle:
+        all_artists.extend([gg_all_line, gg_trail, gg_dot])
+    all_artists_tuple = tuple(all_artists)
+
+    for artist in all_artists_tuple:
+        artist.set_animated(True)
+    fig.canvas.draw()
+    fig.set_layout_engine("none")
+
     play = {"frame": 0, "paused": False, "last_plotted": 0}
+    interrupted = {"flag": False}
+
+    def on_sigint(_sig, _frame):
+        interrupted["flag"] = True
+        if is_live:
+            source.request_stop()
 
     def on_key(event):
         n_ready = source.status()[0] if is_live else n_total
@@ -170,7 +192,14 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
 
+    def init():
+        return all_artists_tuple
+
     def update(_tick: int):
+        if interrupted["flag"]:
+            plt.close(fig)
+            return all_artists_tuple
+
         if is_live:
             n_ready, done, err = source.status()
             states = source.states
@@ -203,7 +232,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         if n_ready == 0:
             status_msg = f"ERROR: {err}" if err else f"Generating step 0/{n_total}..."
             hud_text.set_text(status_msg)
-            return (hud_text,)
+            return all_artists_tuple
 
         if n_ready != play["last_plotted"]:
             ts = t_all[:n_ready]
@@ -239,16 +268,10 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         cursor_delta.set_xdata([t_now, t_now])
         cursor_a.set_xdata([t_now, t_now])
 
-        artists = [
-            car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
-            proj_dot, proj_link, v_line, vt_line, steer_line, a_line, power_line,
-            cursor_v, cursor_delta, cursor_a, hud_text,
-        ]
         if show_kamm_circle:
             start_idx = max(0, frame - 25)
             gg_trail.set_data(a_lat[start_idx : frame + 1], controls[start_idx : frame + 1, 0])
             gg_dot.set_data([a_lat[frame]], [a_long_f])
-            artists.extend([gg_all_line, gg_trail, gg_dot])
 
         a_tot = np.hypot(a_long_f, a_lat[frame])
         fs_label = FAILSAFE_LABELS[int(failsafe_mode[frame])]
@@ -271,13 +294,28 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             elif done:
                 play["frame"] = 0
 
-        return tuple(artists)
+        return all_artists_tuple
 
     anim = FuncAnimation(
-        fig, update, frames=itertools.count(), interval=int(cfg.dt * 1000),
-        blit=False, cache_frame_data=False,
+        fig, update, init_func=init, frames=itertools.count(),
+        interval=int(cfg.dt * 1000), blit=True, cache_frame_data=False,
     )
-    plt.show()
+
+    prev_sigint = None
+    try:
+        prev_sigint = signal.signal(signal.SIGINT, on_sigint)
+    except ValueError:
+        pass
+
+    try:
+        plt.show()
+    except KeyboardInterrupt:
+        if is_live:
+            source.request_stop()
+        plt.close(fig)
+    finally:
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
     return anim
 
 
@@ -307,11 +345,14 @@ if __name__ == "__main__":
         generate=not args.no_resume,
     )
 
-    animate_results(buf, show_kamm_circle=args.kamm)
-
-    if worker is not None:
-        buf.request_stop()
-        worker.join(timeout=5.0)
+    try:
+        animate_results(buf, show_kamm_circle=args.kamm)
+    except KeyboardInterrupt:
+        print("\nInterrupted by user; saving checkpoint...")
+    finally:
+        if worker is not None:
+            buf.request_stop()
+            worker.join(timeout=5.0)
 
     res = buf.to_dict()
     if len(res["time"]) > 0:
