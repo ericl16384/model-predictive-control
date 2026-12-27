@@ -40,6 +40,14 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
   - **Terminal Braking Constraint:** Treating unknown space as occupied is insufficient alone. Enforce a delay-adjusted terminal braking envelope at horizon end $N$, softened with a heavy exact-penalty slack $s_{\text{ics}} \ge 0$:
     $$v_N \cdot t_{\text{delay}} + \frac{v_N^2}{2 \, a_{\text{brake,safe}}} \le d_{\text{visible}} + s_{\text{ics}}$$
     where $t_{\text{delay}} = N_{\text{failsafe}} \cdot \Delta t$ (e.g., $2 \times 0.1\text{ s} = 0.2\text{ s}$), $d_{\text{visible}} = \theta_{\text{frontier}} - \theta_N$ is the remaining known-free spline arc length, and $a_{\text{brake,safe}} = 0.7 \cdot |a_{\text{brake,max}}|$ as a baseline.
+  - **Short-Horizon Terminal Safety / Control-Invariant Terminal Set (Stage 6 Upgrade):**
+    - *Problem (Observed in Stage 4 at $N = 3$):* The longitudinal LOS braking constraint alone cannot prevent wall collisions under a very short horizon because the solver cannot see downstream tight curvature (friction-circle ICS) and can leave the terminal state $k = N$ near a wall or angled toward it ($e_{c,N}, e_{\psi,N}, \delta_N$ unconstrained).
+    - *Solution (`planner.py` $\rightarrow$ `mpc.py`):* Compute a lightweight 1D **backward-integrated safe speed envelope** $v_{\text{cap}}(\theta)$ along the active spline outside the NLP (microseconds on CPU):
+      1. Anchor $v_{\text{cap}}(\theta_{\text{frontier}}) = 0$.
+      2. Cap every knot by corridor curvature: $v_{\text{cap}}(\theta) \le \sqrt{a_{\text{lat,safe}} / |\kappa(\theta)|}$.
+      3. Run one backward pass from $\theta_{\text{frontier}}$ to $\theta_0$ integrating Kamm-limited braking ($a_{\text{brake,safe}}$ adjusted for lateral grip).
+    - *Terminal Constraint:* Replace the scalar $d_{\text{visible}}$ terminal bound with $v_N \le v_{\text{cap}}(\theta_N)$ (incorporating $t_{\text{delay}}$) plus tighter terminal bounds on lateral offset $e_{c,N}$ and heading error $e_{\psi,N}$ so a centerline braking fallback is always feasible from $x_N$.
+    - *Hardware Tradeoff:* Decouples safety from horizon length for cheap onboard CPUs (pairs well with `acados` and/or non-uniform time steps); very short horizons remain collision-free at the cost of more conservative corner entry.
   - **Active Perception / Visibility Gradient (Future Upgrade, Stage 5+):** Pass a local visibility gradient $\nabla_{x,y} \theta_{\text{frontier}}$ into the solver ($\theta_{\text{frontier}}(\mathbf{p}_N) \approx \theta_{\text{frontier},0} + \nabla\theta_{\text{frontier}} \cdot (\mathbf{p}_N - \mathbf{p}_0)$) so the MPC is naturally incentivized to swing wider on corner entry to see further around blind bends with LiDAR.
 - **Unified Always-Feasible Solver & Exact-Penalty Guarantee:**
   - **Single Solver Architecture:** Use one unified `KinematicMPCC` solver on every tick—no separate emergency solver. Keep **physical and actuator constraints hard** (dynamics, initial state, state/control box bounds, motor power curve) so the solver can never cheat physics, while **softening all environmental and safety constraints** (3-circle corridor walls via $s_{\text{wall},k} \ge 0$, Anti-ICS via $s_{\text{ics}} \ge 0$, Kamm's circle via $S_k \ge 0$) so the NLP is mathematically guaranteed to be structurally feasible from any valid state.
@@ -55,24 +63,20 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 - **State Estimation & Traction Loss (Future Upgrade, Stage 9):**
   - Use **EKF or UKF** (not linear KF) for nonlinear vehicle kinematics when fusing ICP/LiDAR SLAM with onboard sensors.
   - **Traction-Loss Event Handling:** Detect tire slip via persistent EKF/UKF yaw-rate residuals vs. kinematic $(v/L)\tan\delta$, dynamically drop the solver's $\mu$ estimate toward kinetic friction $\mu_k < \mu_s$, and prioritize yaw stabilization/counter-steering (plus lateral-grip unloading if $|a_{\text{lat}}|$ saturates Kamm's circle).
+- **Non-Uniform / Varied Time Steps (Future Upgrade, Stage 9):**
+  - **Recommended First Step (Fixed Non-Uniform Grid):** When porting to `acados` and profiling on target hardware, use a fixed non-uniform `time_steps` schedule (e.g., fine steps early at `0.05 s`, medium mid-horizon at `0.15 s`, coarse late at `0.30 s`) to get $3+\text{ s}$ lookahead in $N \approx 20$ knots with zero extra decision variables, a fixed total horizon $T$ for exact-penalty scaling, and no inter-sample constraint cheating.
+  - **Free-Variable $\Delta t_k$ (Optional Research Benchmark):** If later testing adaptive $\Delta t_k \in [\Delta t_{\min}, \Delta t_{\max}]$ as NLP decision variables against the fixed non-uniform baseline:
+    - Keep $\Delta t_0$ locked to the real control period.
+    - Scale stage costs by $\Delta t_k$ and rate/smoothness costs by $1/\Delta t_k$ (continuous-time integral invariance).
+    - Use a hard total-horizon cap $\sum \Delta t_k \le T_{\max}$ (feasible whenever $N \Delta t_{\min} \le T_{\max}$) so exact-penalty slack weights scale cleanly off $T_{\max}$.
+    - Guard against **inter-sample constraint cheating** (stretching $\Delta t_k$ across a tight corner apex so knots miss the wall) and growing RK4 error at large $\Delta t_k$.
 
 #### TODOs & Remaining Decisions
-- **TODO:** Thoroughly test the emergency braking and steering failsafe ladder (including forced solver failure / sudden occlusion scenarios).
-- **Done (Stage 4):** Implemented fallback steering tracking on a **position/arc-length distance basis** along the last valid planned path (`compute_ebrake_control` in `sim.py`), rather than raw time-step indexing.
+- **TODO (Deferred from Stage 4):** Run the forced failsafe ladder test (`force_fail_steps` for 3+ consecutive ticks + sudden occlusion) and the exact-penalty horizon-scaling verification check.
+- **Done (Stage 4):** Verified blind-corner loop and dead-end corridor runs with zero 3-circle collisions; implemented arc-length-tracked fallback steering (`compute_ebrake_control` in `sim.py`).
 - **Remaining Decisions:**
   - Frontier/goal-selection policy for path planning (Stage 6).
   - What is the mathematical proof that eliminates the possibility of an ICS when using `d_visible`, assuming accurate kinematics?
-  - How can we weight the varied time step optimization to get efficient pathing while also looking far ahead?
-- **Unreviewed Idea:**
-  - Varied time steps, possibly allowing further lookahead by using less compute on open sections. Make the cost function independent of the individual time step sizes. This will allow us to vary the time step sizes without conflicting with the kinematic optimization. Make the individual time steps a solution variable and implement a tiebreaker cost that prefers smoothness of the time steps. To verify that the independence between the kinematic solution and the time step size, implement a tiny cost to varying from a fixed time step size. In that case, the time steps should remain essentially equal to that fixed value. Important: the maximum time horizon must be soft limited using a slack weight such that the other slack weights can be scaled accordingly.
-- **Short-Horizon Terminal Safety / Control-Invariant Terminal Set (Stage 6 Upgrade):**
-  - *Problem (Observed in Stage 4 at $N = 3$):* The longitudinal LOS braking constraint alone cannot prevent wall collisions under a very short horizon because the solver cannot see downstream tight curvature (friction-circle ICS) and can leave the terminal state $k = N$ near a wall or angled toward it ($e_{c,N}, e_{\psi,N}, \delta_N$ unconstrained).
-  - *Solution (`planner.py` $\rightarrow$ `mpc.py`):* Compute a lightweight 1D **backward-integrated safe speed envelope** $v_{\text{cap}}(\theta)$ along the active spline outside the NLP (microseconds on CPU):
-    1. Anchor $v_{\text{cap}}(\theta_{\text{frontier}}) = 0$.
-    2. Cap every knot by corridor curvature: $v_{\text{cap}}(\theta) \le \sqrt{a_{\text{lat,safe}} / |\kappa(\theta)|}$.
-    3. Run one backward pass from $\theta_{\text{frontier}}$ to $\theta_0$ integrating Kamm-limited braking ($a_{\text{brake,safe}}$ adjusted for lateral grip).
-  - *Terminal Constraint:* Replace the scalar $d_{\text{visible}}$ terminal bound with $v_N \le v_{\text{cap}}(\theta_N)$ (incorporating $t_{\text{delay}}$) plus tighter terminal bounds on lateral offset $e_{c,N}$ and heading error $e_{\psi,N}$ so a centerline braking fallback is always feasible from $x_N$.
-  - *Hardware Tradeoff:* Decouples safety from horizon length for cheap onboard CPUs (pairs well with `acados` and/or non-uniform time steps); very short horizons remain collision-free at the cost of more conservative corner entry.
 
 #### Tech Stack
 - **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50--100 Hz real-time execution.
@@ -86,9 +90,9 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking a fixed path in CasADi/IPOPT with steering and acceleration bounds.
 2. **Physics & Limits *(Done)*:** Promoted `delta` to state; added steering rate limits, Kamm's circle (with feasibility slack), and motor power curve.
 3. **Cartesian MPCC *(Done)*:** Removed fixed target speed; embedded a smooth periodic cubic B-spline in CasADi to maximize progress `theta` subject to Kamm's circle, the power curve, a strict footprint-offset corridor, and a speed-dependent normalized cubic wall cushion.
-4. **Anti-ICS *(Implemented — Pending Verification)*:** Unified always-feasible solver with horizon-scaled exact-penalty slacks, delay-adjusted Anti-ICS braking envelope (geometric LOS frontier), 3-circle collision footprint enforced in MPC and verified in sim, numerical failsafe ladder (with arc-length-tracked fallback steering), blind-corner loop and dead-end test maps, plus live-streaming blitted visualization and incremental `.npz` save/resume (`save_load.py`).
+4. **Anti-ICS *(Core Verified — Stress Tests Deferred)*:** Unified always-feasible solver with horizon-scaled exact-penalty slacks, delay-adjusted Anti-ICS braking envelope (geometric LOS frontier), 3-circle collision footprint enforced in MPC and verified in sim, numerical failsafe ladder (with arc-length-tracked fallback steering), blind-corner loop and dead-end test maps (both verified), plus live-streaming blitted visualization and incremental `.npz` save/resume (`save_load.py`).
 5. **LiDAR:** Build a map from LiDAR data as the car drives. Make sure that we differentiate between safe areas, blocked areas, and unknown areas.
-6. **A\*:** Branching road network with dead ends, 2D A* with hysteresis, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`).
+6. **A\*:** Branching road network with dead ends, 2D A* with hysteresis, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`), and backward-integrated safe speed envelope $v_{\text{cap}}(\theta)$ + terminal alignment bounds for short-horizon safety.
 7. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, and tight recovery maneuvers.
 8. **Reverse mode option:** Cusp-splitting reverse mode.
-9. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF/UKF, actuation latency (calibrating `d_0` and `tau_lat`), and traction-loss handling; port solver to `acados`.
+9. **Sim-to-Real Prep:** Move to F1TENTH Gym; add sensor noise, EKF/UKF, actuation latency (calibrating `d_0` and `tau_lat`), traction-loss handling, and fixed non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark) when porting the solver to `acados`.
