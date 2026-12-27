@@ -18,10 +18,10 @@ class SimConfig:
     max_steer_rate: float = np.deg2rad(500.0)  # [rad/s]
     max_accel: float = 4.5                     # [m/s^2] low-speed torque limit
     max_brake: float = -6.0                    # [m/s^2]
-    power_to_mass: float = 22.0                # [W/kg] = P_max / m (caps high-speed accel)
+    power_to_mass: float = 44.0                # [W/kg] = P_max / m (caps high-speed accel)
     mu: float = 0.80                           # [-] tire-road friction coefficient
     g: float = 9.81                            # [m/s^2]
-    max_speed: float = 15.0                    # [m/s]
+    max_speed: float = 30.0                    # [m/s]
     min_speed: float = 0.0                     # [m/s]
 
     # MPC parameters
