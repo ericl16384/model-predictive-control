@@ -26,7 +26,7 @@ class SimConfig:
 
     # MPC parameters
     dt: float = 0.2                            # [s]
-    horizon: int = 25                          # [steps]
+    horizon: int = 20                          # [steps]
     sim_duration: float = 120.0                # [s]
 
     # Reference path & corridor parameters
@@ -47,7 +47,7 @@ class SimConfig:
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
 
     # Stage 4: Anti-ICS & Failsafe parameters
-    vis_range: float = 50.0                    # [m] nominal sensor range reference
+    vis_range: float = 100.0                   # [m] nominal sensor range reference
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
@@ -55,7 +55,7 @@ class SimConfig:
     # Stage 5/6: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
     lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
     lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
-    lidar_range: float = 50.0                  # [m] max LiDAR range (50 m for Lap 1 top speed)
+    lidar_range: float = 100.0                 # [m] max LiDAR range (50 m for Lap 1 top speed)
     lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
     lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
     lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)
@@ -71,15 +71,15 @@ class SimConfig:
     log_odds_occ_thresh: float = 0.40          # [log-odds] confirmed OCCUPIED if l >= thresh
 
     # MPCC cost weights
-    w_c: float = 0.05                          # contouring error weight; tiny tie-breaker (wall-driven line)
+    w_c: float = 0.01                          # contouring error weight; tiny tie-breaker (wall-driven line)
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
     w_wall: float = 40.0                       # normalized speed-dependent cubic wall cushion weight
-    w_psi: float = 0.01                        # small heading alignment weight (can zero later)
+    w_psi: float = 0.0                         # small heading alignment weight (can zero later)
     w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
-    w_dv_theta: float = 0.005                  # virtual progress speed smoothness
+    w_dv_theta: float = 0.01                   # virtual progress speed smoothness
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
