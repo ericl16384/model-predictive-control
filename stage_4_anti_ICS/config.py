@@ -25,7 +25,7 @@ class SimConfig:
 
     # MPC parameters
     dt: float = 0.1                            # [s]
-    horizon: int = 25                          # [steps] (2.5 s lookahead)
+    horizon: int = 3                           # [steps] (2.5 s lookahead)
     sim_duration: float = 25.0                 # [s]
 
     # Reference path & corridor parameters

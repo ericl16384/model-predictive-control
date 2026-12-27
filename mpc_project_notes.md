@@ -65,6 +65,14 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
   - How can we weight the varied time step optimization to get efficient pathing while also looking far ahead?
 - **Unreviewed Idea:**
   - Varied time steps, possibly allowing further lookahead by using less compute on open sections. Make the cost function independent of the individual time step sizes. This will allow us to vary the time step sizes without conflicting with the kinematic optimization. Make the individual time steps a solution variable and implement a tiebreaker cost that prefers smoothness of the time steps. To verify that the independence between the kinematic solution and the time step size, implement a tiny cost to varying from a fixed time step size. In that case, the time steps should remain essentially equal to that fixed value. Important: the maximum time horizon must be soft limited using a slack weight such that the other slack weights can be scaled accordingly.
+- **Short-Horizon Terminal Safety / Control-Invariant Terminal Set (Stage 6 Upgrade):**
+  - *Problem (Observed in Stage 4 at $N = 3$):* The longitudinal LOS braking constraint alone cannot prevent wall collisions under a very short horizon because the solver cannot see downstream tight curvature (friction-circle ICS) and can leave the terminal state $k = N$ near a wall or angled toward it ($e_{c,N}, e_{\psi,N}, \delta_N$ unconstrained).
+  - *Solution (`planner.py` $\rightarrow$ `mpc.py`):* Compute a lightweight 1D **backward-integrated safe speed envelope** $v_{\text{cap}}(\theta)$ along the active spline outside the NLP (microseconds on CPU):
+    1. Anchor $v_{\text{cap}}(\theta_{\text{frontier}}) = 0$.
+    2. Cap every knot by corridor curvature: $v_{\text{cap}}(\theta) \le \sqrt{a_{\text{lat,safe}} / |\kappa(\theta)|}$.
+    3. Run one backward pass from $\theta_{\text{frontier}}$ to $\theta_0$ integrating Kamm-limited braking ($a_{\text{brake,safe}}$ adjusted for lateral grip).
+  - *Terminal Constraint:* Replace the scalar $d_{\text{visible}}$ terminal bound with $v_N \le v_{\text{cap}}(\theta_N)$ (incorporating $t_{\text{delay}}$) plus tighter terminal bounds on lateral offset $e_{c,N}$ and heading error $e_{\psi,N}$ so a centerline braking fallback is always feasible from $x_N$.
+  - *Hardware Tradeoff:* Decouples safety from horizon length for cheap onboard CPUs (pairs well with `acados` and/or non-uniform time steps); very short horizons remain collision-free at the cost of more conservative corner entry.
 
 #### Tech Stack
 - **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50--100 Hz real-time execution.
