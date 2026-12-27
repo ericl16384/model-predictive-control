@@ -1,13 +1,17 @@
 """
 Stage 4 Closed-Loop Simulation Runner, Track Generators, Geometric LOS Frontier,
-3-Circle Collision Verifier, and Numerical Failsafe Ladder.
-Depends on `config.py` and `mpc.py`.
+3-Circle Collision Verifier, Numerical Failsafe Ladder, and Live/Resumable Execution.
+Depends on `config.py`, `mpc.py`, and `save_load.py`.
 """
 
+from pathlib import Path
+import threading
+import traceback
 import numpy as np
 
 from config import SimConfig
 from mpc import KinematicMPCC, ReferenceSpline, build_rk4_integrator
+from save_load import LiveSimBuffer, load_checkpoint
 
 
 # --- Track Waypoint Generators ---
@@ -63,16 +67,16 @@ def generate_blind_loop(n_points: int = 1000) -> tuple[np.ndarray, bool]:
         ang = np.linspace(ang0, ang1, n_seg, endpoint=False)
         pts.append(np.column_stack([cx + radius * np.cos(ang), cy + radius * np.sin(ang)]))
 
-    add_line(np.array([r90, 0.0]), np.array([42.0, 0.0]))                # 37.5 m East straight
-    add_arc(42.0, r180, r180, -np.pi / 2.0, np.pi / 2.0)                 # 180-deg blind hairpin
-    add_line(np.array([42.0, 12.0]), np.array([22.0 + r90, 12.0]))       # 15.5 m West straight
-    add_arc(22.0 + r90, 12.0 + r90, r90, -np.pi / 2.0, -np.pi)           # 90-deg right blind corner
-    add_line(np.array([22.0, 12.0 + r90]), np.array([22.0, 34.0 - r90])) # 13.0 m North straight
-    add_arc(22.0 - r90, 34.0 - r90, r90, 0.0, np.pi / 2.0)               # 90-deg left blind corner
-    add_line(np.array([22.0 - r90, 34.0]), np.array([r90, 34.0]))        # 13.0 m West straight
-    add_arc(r90, 34.0 - r90, r90, np.pi / 2.0, np.pi)                    # 90-deg left blind corner
-    add_line(np.array([0.0, 34.0 - r90]), np.array([0.0, r90]))          # 25.0 m South straight
-    add_arc(r90, r90, r90, np.pi, 1.5 * np.pi)                           # 90-deg left blind corner
+    add_line(np.array([r90, 0.0]), np.array([42.0, 0.0]))
+    add_arc(42.0, r180, r180, -np.pi / 2.0, np.pi / 2.0)
+    add_line(np.array([42.0, 12.0]), np.array([22.0 + r90, 12.0]))
+    add_arc(22.0 + r90, 12.0 + r90, r90, -np.pi / 2.0, -np.pi)
+    add_line(np.array([22.0, 12.0 + r90]), np.array([22.0, 34.0 - r90]))
+    add_arc(22.0 - r90, 34.0 - r90, r90, 0.0, np.pi / 2.0)
+    add_line(np.array([22.0 - r90, 34.0]), np.array([r90, 34.0]))
+    add_arc(r90, 34.0 - r90, r90, np.pi / 2.0, np.pi)
+    add_line(np.array([0.0, 34.0 - r90]), np.array([0.0, r90]))
+    add_arc(r90, r90, r90, np.pi, 1.5 * np.pi)
     return np.vstack(pts), True
 
 
@@ -149,7 +153,6 @@ def compute_los_frontier(
         if np.hypot(r[0], r[1]) > vis_range:
             break
 
-        # Vectorized segment-segment intersection test against all wall segments
         rxs = r[0] * wall_S[:, 1] - r[1] * wall_S[:, 0]
         valid = np.abs(rxs) > 1e-10
         if np.any(valid):
@@ -211,18 +214,15 @@ def compute_ebrake_control(
     """
     x, y, psi, v, delta = state
 
-    # Spatial arc-length projection onto last valid path
     dists_sq = (ref_xy[:, 0] - x) ** 2 + (ref_xy[:, 1] - y) ** 2
     idx0 = int(np.argmin(dists_sq))
     seg_len = np.hypot(np.diff(ref_xy[:, 0]), np.diff(ref_xy[:, 1]))
     s_cum = np.concatenate(([0.0], np.cumsum(seg_len)))
     lookahead = max(2.0, 0.5 * v)
     target_s = min(s_cum[-1], s_cum[idx0] + lookahead)
-    target_idx = int(np.searchsorted(s_cum, target_s))
-    target_idx = min(target_idx, len(ref_xy) - 1)
+    target_idx = min(int(np.searchsorted(s_cum, target_s)), len(ref_xy) - 1)
     tx, ty = ref_xy[target_idx]
 
-    # Pure-pursuit steering in vehicle body frame
     c, s = np.cos(psi), np.sin(psi)
     dx_b = c * (tx - x) + s * (ty - y)
     dy_b = -s * (tx - x) + c * (ty - y)
@@ -230,7 +230,6 @@ def compute_ebrake_control(
     delta_des = float(np.clip(np.arctan2(2.0 * cfg.wheelbase * dy_b, ld_sq), -cfg.max_steer, cfg.max_steer))
     delta_dot_cmd = float(np.clip((delta_des - delta) / cfg.dt, -cfg.max_steer_rate, cfg.max_steer_rate))
 
-    # Kamm-limited maximum safe braking without reversing
     a_lat = (v**2) * np.tan(delta) / cfg.wheelbase
     a_long_fric = float(np.sqrt(max(0.0, (cfg.mu * cfg.g) ** 2 - a_lat**2)))
     if v > 0.05:
@@ -240,171 +239,256 @@ def compute_ebrake_control(
     return np.array([a_cmd, delta_dot_cmd])
 
 
-# --- Closed-Loop Simulation ---
+# --- Setup, Stepping Loop, Synchronous & Live Simulation Runners ---
 
-def run_simulation(cfg: SimConfig | None = None) -> dict:
+def prepare_simulation(
+    cfg: SimConfig | None = None,
+    resume_from: str | Path | None = None,
+    target_duration: float | None = None,
+) -> tuple[LiveSimBuffer, ReferenceSpline | None, dict]:
+    """Initializes a fresh or resumed LiveSimBuffer (plus spline if further steps remain)."""
+    if resume_from is not None:
+        ckpt = load_checkpoint(resume_from)
+        cfg = ckpt["cfg"]
+        if target_duration is not None and target_duration > cfg.sim_duration:
+            cfg.sim_duration = target_duration
+        n_steps = max(int(round(cfg.sim_duration / cfg.dt)), ckpt["n_completed"])
+        buf = LiveSimBuffer(
+            cfg, n_steps, ckpt["track"], ckpt["track_length"], ckpt["periodic"],
+            ckpt["logs"]["states"][0],
+        )
+        buf.load_prefix(ckpt["logs"], ckpt["n_completed"])
+        resume_state = ckpt["resume_state"]
+        spline = None
+        if buf.n_completed < n_steps:
+            waypoints, periodic = build_track(cfg)
+            pad_fwd = cfg.horizon * cfg.dt * cfg.max_speed + 25.0
+            spline = ReferenceSpline(waypoints, pad_fwd=pad_fwd, periodic=periodic)
+        return buf, spline, resume_state
+
     if cfg is None:
         cfg = SimConfig()
-
-    print(
-        f"[Note] Track='{cfg.track_type}' | R_vis={cfg.vis_range:.1f} m | "
-        f"t_delay={cfg.t_delay:.2f} s | w_wall_lin={cfg.w_wall_lin:.0f} | w_ics_lin={cfg.w_ics_lin:.0f}"
-    )
+    if target_duration is not None:
+        cfg.sim_duration = target_duration
 
     waypoints, periodic = build_track(cfg)
     pad_fwd = cfg.horizon * cfg.dt * cfg.max_speed + 25.0
     spline = ReferenceSpline(waypoints, pad_fwd=pad_fwd, periodic=periodic)
     track = spline.sample_track(cfg.corridor_half_width)
-    wall_P, wall_Q = build_wall_segments(track)
 
+    x0_ref, y0_ref, _, _, phi0_ref = spline.eval_point(0.0)
+    init_state = np.array([x0_ref, y0_ref - 0.8, phi0_ref, 1.0, 0.0])
+    n_steps = int(round(cfg.sim_duration / cfg.dt))
+    buf = LiveSimBuffer(cfg, n_steps, track, spline.length, periodic, init_state)
+    resume_state = {
+        "a_prev": 0.0,
+        "v_theta_prev": float(init_state[3]),
+        "theta": spline.project(init_state[0], init_state[1]),
+        "total_progress": 0.0,
+        "fail_count": 0,
+        "last_valid_U": None,
+        "last_valid_X": None,
+        "last_valid_V_theta": None,
+        "mpc_warm_start": None,
+    }
+    return buf, spline, resume_state
+
+
+def _run_loop(
+    buf: LiveSimBuffer,
+    spline: ReferenceSpline,
+    resume_state: dict,
+    save_path: str | Path | None = None,
+    save_every: int = 10,
+) -> None:
+    cfg = buf.cfg
+    start_k = buf.n_completed
+    wall_P, wall_Q = build_wall_segments(buf.track)
     mpc = KinematicMPCC(cfg, spline)
+    mpc.set_warm_start(resume_state.get("mpc_warm_start"))
     plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
 
-    # Initial 5-state plant: [px, py, psi, v, delta]
-    x0_ref, y0_ref, _, _, phi0_ref = spline.eval_point(0.0)
-    state = np.array([x0_ref, y0_ref - 0.8, phi0_ref, 1.0, 0.0])
-    a_prev = 0.0
-    v_theta_prev = float(state[3])
-    theta = spline.project(state[0], state[1])
-    total_progress = 0.0
+    state = buf.states[start_k].copy()
+    a_prev = float(resume_state["a_prev"])
+    v_theta_prev = float(resume_state["v_theta_prev"])
+    theta = float(resume_state["theta"])
+    total_progress = float(resume_state["total_progress"])
+    fail_count = int(resume_state["fail_count"])
+    last_valid_U = resume_state["last_valid_U"]
+    last_valid_X = resume_state["last_valid_X"]
+    last_valid_V_theta = resume_state["last_valid_V_theta"]
 
-    n_steps = int(cfg.sim_duration / cfg.dt)
-    states = np.zeros((n_steps + 1, 5))
-    controls = np.zeros((n_steps, 2))
-    v_theta_log = np.zeros(n_steps)
-    theta_log = np.zeros(n_steps)
-    progress_log = np.zeros(n_steps)
-    ref_proj_log = np.zeros((n_steps, 2))
-    e_c_log = np.zeros(n_steps)
-    e_l_log = np.zeros(n_steps)
-    predictions = np.zeros((n_steps, 5, cfg.horizon + 1))
-    a_lat_log = np.zeros(n_steps)
-    solve_times = np.zeros(n_steps)
+    def current_resume_state() -> dict:
+        return {
+            "a_prev": a_prev,
+            "v_theta_prev": v_theta_prev,
+            "theta": theta,
+            "total_progress": total_progress,
+            "fail_count": fail_count,
+            "last_valid_U": last_valid_U,
+            "last_valid_X": last_valid_X,
+            "last_valid_V_theta": last_valid_V_theta,
+            "mpc_warm_start": mpc.get_warm_start(),
+        }
 
-    # Stage 4 telemetry logs
-    theta_frontier_log = np.zeros(n_steps)
-    frontier_xy_log = np.zeros((n_steps, 2))
-    d_visible_log = np.zeros(n_steps)
-    min_clearance_log = np.zeros(n_steps)
-    collisions_log = np.zeros(n_steps, dtype=bool)
-    s_wall_log = np.zeros(n_steps)
-    s_ics_log = np.zeros(n_steps)
-    failsafe_log = np.zeros(n_steps, dtype=int)  # 0=NOMINAL, 1=SHIFTED, 2=EBRAKE
-    converged_log = np.zeros(n_steps, dtype=bool)
+    try:
+        for k in range(start_k, buf.n_steps):
+            if buf.stop_event.is_set():
+                break
 
-    states[0] = state
-    fail_count = 0
-    last_valid_U: np.ndarray | None = None
-    last_valid_X: np.ndarray | None = None
-    last_valid_V_theta: np.ndarray | None = None
+            prev_theta = theta
+            theta = spline.project(state[0], state[1], last_theta=prev_theta)
+            d_theta = theta - prev_theta
+            if buf.periodic:
+                if d_theta < -0.5 * spline.length:
+                    d_theta += spline.length
+                elif d_theta > 0.5 * spline.length:
+                    d_theta -= spline.length
+            total_progress += d_theta
 
-    for k in range(n_steps):
-        prev_theta = theta
-        theta = spline.project(state[0], state[1], last_theta=prev_theta)
-        d_theta = theta - prev_theta
-        if periodic:
-            if d_theta < -0.5 * spline.length:
-                d_theta += spline.length
-            elif d_theta > 0.5 * spline.length:
-                d_theta -= spline.length
-        total_progress += d_theta
+            xr, yr, cos_phi, sin_phi, _ = spline.eval_point(theta)
+            ex, ey = state[0] - xr, state[1] - yr
+            e_c = sin_phi * ex - cos_phi * ey
+            e_l = -cos_phi * ex - sin_phi * ey
+            a_lat = (state[3] ** 2) * np.tan(state[4]) / cfg.wheelbase
 
-        xr, yr, cos_phi, sin_phi, _ = spline.eval_point(theta)
-        ex, ey = state[0] - xr, state[1] - yr
-        e_c_log[k] = sin_phi * ex - cos_phi * ey
-        e_l_log[k] = -cos_phi * ex - sin_phi * ey
-        ref_proj_log[k] = [xr, yr]
-        theta_log[k] = theta
-        progress_log[k] = total_progress
-        a_lat_log[k] = (state[3] ** 2) * np.tan(state[4]) / cfg.wheelbase
+            theta_frontier, frontier_xy = compute_los_frontier(
+                state[0], state[1], theta, spline, wall_P, wall_Q, cfg.vis_range
+            )
+            clr = compute_min_wall_clearance(state[0], state[1], state[2], wall_P, wall_Q, cfg)
 
-        # Geometric LOS frontier & 3-circle wall clearance verification
-        theta_frontier, frontier_xy = compute_los_frontier(
-            state[0], state[1], theta, spline, wall_P, wall_Q, cfg.vis_range
-        )
-        theta_frontier_log[k] = theta_frontier
-        frontier_xy_log[k] = frontier_xy
-        d_visible_log[k] = theta_frontier - theta
-
-        clr = compute_min_wall_clearance(state[0], state[1], state[2], wall_P, wall_Q, cfg)
-        min_clearance_log[k] = clr
-        collisions_log[k] = clr < 0.0
-
-        # Always attempt nominal MPCC solve (unless forced failure test tick)
-        if k in cfg.force_fail_steps:
-            sol = {"converged": False, "solve_ms": 0.0, "s_wall_max": 0.0, "s_ics": 0.0}
-        else:
-            sol = mpc.solve(state, theta, a_prev, v_theta_prev, theta_frontier)
-
-        solve_times[k] = sol["solve_ms"]
-        s_wall_log[k] = sol["s_wall_max"]
-        s_ics_log[k] = sol["s_ics"]
-        converged_log[k] = sol["converged"]
-
-        # Numerical Failsafe Ladder
-        if sol["converged"]:
-            fail_count = 0
-            failsafe_log[k] = 0
-            u_cmd = sol["u0"]
-            v_theta_cmd = sol["v_theta0"]
-            X_pred = sol["X_pred"]
-            last_valid_U = sol["U_pred"]
-            last_valid_X = sol["X_pred"]
-            last_valid_V_theta = sol["V_theta_pred"]
-        else:
-            fail_count += 1
-            if fail_count == 1 and last_valid_U is not None and last_valid_U.shape[1] >= 2:
-                failsafe_log[k] = 1
-                u_cmd = last_valid_U[:, 1]
-                v_theta_cmd = float(last_valid_V_theta[1])
-                X_pred = np.hstack([last_valid_X[:, 1:], last_valid_X[:, -1:]])
+            if k in cfg.force_fail_steps:
+                sol = {"converged": False, "solve_ms": 0.0, "s_wall_max": 0.0, "s_ics": 0.0}
             else:
-                failsafe_log[k] = 2
-                ref_xy = last_valid_X[:2, :].T if last_valid_X is not None else track["center"]
-                u_cmd = compute_ebrake_control(state, ref_xy, cfg)
-                v_theta_cmd = float(state[3])
-                X_pred = last_valid_X if last_valid_X is not None else np.repeat(state[:, None], cfg.horizon + 1, axis=1)
+                sol = mpc.solve(state, theta, a_prev, v_theta_prev, theta_frontier)
 
-        state = np.array(plant_rk4(state, u_cmd)).flatten()
-        a_prev = float(u_cmd[0])
-        v_theta_prev = v_theta_cmd
+            if sol["converged"]:
+                fail_count = 0
+                fs_mode = 0
+                u_cmd = sol["u0"]
+                v_theta_cmd = sol["v_theta0"]
+                X_pred = sol["X_pred"]
+                last_valid_U = sol["U_pred"]
+                last_valid_X = sol["X_pred"]
+                last_valid_V_theta = sol["V_theta_pred"]
+            else:
+                fail_count += 1
+                if fail_count == 1 and last_valid_U is not None and last_valid_U.shape[1] >= 2:
+                    fs_mode = 1
+                    u_cmd = last_valid_U[:, 1]
+                    v_theta_cmd = float(last_valid_V_theta[1])
+                    X_pred = np.hstack([last_valid_X[:, 1:], last_valid_X[:, -1:]])
+                else:
+                    fs_mode = 2
+                    ref_xy = last_valid_X[:2, :].T if last_valid_X is not None else buf.track["center"]
+                    u_cmd = compute_ebrake_control(state, ref_xy, cfg)
+                    v_theta_cmd = float(state[3])
+                    X_pred = (
+                        last_valid_X
+                        if last_valid_X is not None
+                        else np.repeat(state[:, None], cfg.horizon + 1, axis=1)
+                    )
 
-        states[k + 1] = state
-        controls[k] = u_cmd
-        v_theta_log[k] = v_theta_cmd
-        predictions[k] = X_pred
+            next_state = np.array(plant_rk4(state, u_cmd)).flatten()
+            a_prev = float(u_cmd[0])
+            v_theta_prev = v_theta_cmd
+            state = next_state
 
-    return {
-        "cfg": cfg,
-        "time": np.arange(n_steps) * cfg.dt,
-        "track": track,
-        "track_length": spline.length,
-        "periodic": periodic,
-        "states": states,
-        "controls": controls,
-        "v_theta": v_theta_log,
-        "theta": theta_log,
-        "progress": progress_log,
-        "ref_proj": ref_proj_log,
-        "e_c": e_c_log,
-        "e_l": e_l_log,
-        "predictions": predictions,
-        "a_lat": a_lat_log,
-        "solve_times_ms": solve_times,
-        "theta_frontier": theta_frontier_log,
-        "frontier_xy": frontier_xy_log,
-        "d_visible": d_visible_log,
-        "min_clearance": min_clearance_log,
-        "collisions": collisions_log,
-        "s_wall_max": s_wall_log,
-        "s_ics": s_ics_log,
-        "failsafe_mode": failsafe_log,
-        "converged": converged_log,
-    }
+            buf.record_step(
+                k,
+                next_state,
+                controls=u_cmd,
+                v_theta=v_theta_cmd,
+                theta=theta,
+                progress=total_progress,
+                ref_proj=np.array([xr, yr]),
+                e_c=e_c,
+                e_l=e_l,
+                predictions=X_pred,
+                a_lat=a_lat,
+                solve_times_ms=sol["solve_ms"],
+                theta_frontier=theta_frontier,
+                frontier_xy=frontier_xy,
+                d_visible=theta_frontier - theta,
+                min_clearance=clr,
+                collisions=clr < 0.0,
+                s_wall_max=sol["s_wall_max"],
+                s_ics=sol["s_ics"],
+                failsafe_mode=fs_mode,
+                converged=sol["converged"],
+            )
+
+            if save_path is not None and save_every > 0 and (k + 1) % save_every == 0:
+                buf.save(save_path, current_resume_state())
+    except Exception as exc:
+        traceback.print_exc()
+        with buf.lock:
+            buf.error = exc
+    finally:
+        if save_path is not None and buf.n_completed > start_k:
+            buf.save(save_path, current_resume_state())
+        with buf.lock:
+            buf.done = True
+
+
+def start_live_simulation(
+    cfg: SimConfig | None = None,
+    *,
+    save_path: str | Path | None = "sim_save.npz",
+    resume_from: str | Path | None = None,
+    target_duration: float | None = None,
+    save_every: int = 10,
+    generate: bool = True,
+) -> tuple[LiveSimBuffer, threading.Thread | None]:
+    """Starts (or resumes) simulation generation in a background thread and returns a LiveSimBuffer."""
+    buf, spline, resume_state = prepare_simulation(
+        cfg=cfg, resume_from=resume_from, target_duration=target_duration
+    )
+    print(
+        f"[Note] Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
+        f"R_vis={buf.cfg.vis_range:.1f} m | t_delay={buf.cfg.t_delay:.2f} s | save={save_path}"
+    )
+
+    if not generate or spline is None or buf.n_completed >= buf.n_steps:
+        with buf.lock:
+            buf.done = True
+        return buf, None
+
+    thread = threading.Thread(
+        target=_run_loop,
+        args=(buf, spline, resume_state, save_path, save_every),
+        daemon=True,
+    )
+    thread.start()
+    return buf, thread
+
+
+def run_simulation(
+    cfg: SimConfig | None = None,
+    *,
+    save_path: str | Path | None = None,
+    resume_from: str | Path | None = None,
+    target_duration: float | None = None,
+    save_every: int = 10,
+) -> dict:
+    """Runs (or resumes) a simulation synchronously and returns the standard results dict."""
+    buf, spline, resume_state = prepare_simulation(
+        cfg=cfg, resume_from=resume_from, target_duration=target_duration
+    )
+    print(
+        f"[Note] Track='{buf.cfg.track_type}' | steps={buf.n_completed}/{buf.n_steps} | "
+        f"R_vis={buf.cfg.vis_range:.1f} m | t_delay={buf.cfg.t_delay:.2f} s"
+    )
+    if spline is not None and buf.n_completed < buf.n_steps:
+        _run_loop(buf, spline, resume_state, save_path=save_path, save_every=save_every)
+    else:
+        with buf.lock:
+            buf.done = True
+    return buf.to_dict()
 
 
 if __name__ == "__main__":
-    results = run_simulation()
+    results = run_simulation(save_path="sim_save.npz")
     cfg = results["cfg"]
     a_tot = np.hypot(results["controls"][:, 0], results["a_lat"])
     laps = results["progress"][-1] / results["track_length"]

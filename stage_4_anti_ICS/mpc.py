@@ -80,7 +80,6 @@ class ReferenceSpline:
             x_u = np.interp(s_u, s_cum, pts[:, 0])
             y_u = np.interp(s_u, s_cum, pts[:, 1])
 
-            # Tangent-extrapolate knots past [0, L] so IPOPT line search stays in-domain
             t0 = np.array([x_u[1] - x_u[0], y_u[1] - y_u[0]])
             t0 /= np.hypot(t0[0], t0[1]) + 1e-12
             t1 = np.array([x_u[-1] - x_u[-2], y_u[-1] - y_u[-2]])
@@ -95,7 +94,6 @@ class ReferenceSpline:
             x_ext = np.concatenate([x_u[0] + back_steps * t0[0], x_u, x_u[-1] + fwd_steps * t1[0]])
             y_ext = np.concatenate([y_u[0] + back_steps * t0[1], y_u, y_u[-1] + fwd_steps * t1[1]])
 
-        # CasADi cubic B-spline interpolants & exact symbolic derivatives
         self.x_fn = ca.interpolant("x_ref", "bspline", [s_ext], x_ext)
         self.y_fn = ca.interpolant("y_ref", "bspline", [s_ext], y_ext)
 
@@ -103,7 +101,6 @@ class ReferenceSpline:
         self.dx_fn = ca.Function("dx_ref", [s_sym], [ca.jacobian(self.x_fn(s_sym), s_sym)])
         self.dy_fn = ca.Function("dy_ref", [s_sym], [ca.jacobian(self.y_fn(s_sym), s_sym)])
 
-        # Dense lookup table for fast closed-loop projection and plotting
         self._s_lut = np.linspace(0.0, self.length, n_lookup, endpoint=not self.periodic)
         self._ds_lut = self.length / (n_lookup if self.periodic else (n_lookup - 1))
         self._x_lut = np.array([float(self.x_fn(s)) for s in self._s_lut])
@@ -148,7 +145,6 @@ class ReferenceSpline:
         dy = y - self._y_lut[cand]
         best_idx = int(cand[int(np.argmin(dx * dx + dy * dy))])
 
-        # Local tangent refinement for sub-grid accuracy
         ex = x - self._x_lut[best_idx]
         ey = y - self._y_lut[best_idx]
         delta_s = ex * self._tx_lut[best_idx] + ey * self._ty_lut[best_idx]
@@ -188,19 +184,19 @@ class KinematicMPCC:
         self.rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
 
         self.opti = ca.Opti()
-        self.X = self.opti.variable(5, self.N + 1)     # plant state [px, py, psi, v, delta]
-        self.Theta = self.opti.variable(self.N + 1)    # virtual progress [m]
-        self.U = self.opti.variable(2, self.N)         # plant control [a, delta_dot]
-        self.V_theta = self.opti.variable(self.N)      # virtual progress speed [m/s]
-        self.S = self.opti.variable(self.N + 1)        # friction-circle slack (>= 0)
-        self.S_wall = self.opti.variable(self.N)       # 3-circle wall penetration slack for k=1..N (>= 0)
-        self.S_ics = self.opti.variable(1)             # terminal Anti-ICS slack (>= 0)
+        self.X = self.opti.variable(5, self.N + 1)
+        self.Theta = self.opti.variable(self.N + 1)
+        self.U = self.opti.variable(2, self.N)
+        self.V_theta = self.opti.variable(self.N)
+        self.S = self.opti.variable(self.N + 1)
+        self.S_wall = self.opti.variable(self.N)
+        self.S_ics = self.opti.variable(1)
 
         self.P_x0 = self.opti.parameter(5)
         self.P_theta0 = self.opti.parameter(1)
         self.P_a_prev = self.opti.parameter(1)
         self.P_v_theta_prev = self.opti.parameter(1)
-        self.P_theta_frontier = self.opti.parameter(1)  # unwrapped LOS frontier arc length [m]
+        self.P_theta_frontier = self.opti.parameter(1)
 
         a_fric_sq = (cfg.mu * cfg.g) ** 2
         w_eff = cfg.effective_corridor_half_width
@@ -223,7 +219,6 @@ class KinematicMPCC:
             return e_c, e_l, e_psi
 
         def circle_lateral_errors(x_k, theta_k):
-            """Evaluates signed lateral error e_c for each of the 3 chassis circles."""
             cos_psi = ca.cos(x_k[2])
             sin_psi = ca.sin(x_k[2])
             e_c_list = []
@@ -274,7 +269,6 @@ class KinematicMPCC:
                 + cushion_k
             )
 
-            # Soft 3-circle corridor walls (k >= 1 keeps fixed x0 feasible)
             if k >= 1:
                 s_w = self.S_wall[k - 1]
                 for ec_j in circle_ecs_k:
@@ -282,14 +276,10 @@ class KinematicMPCC:
                     self.opti.subject_to(-ec_j <= w_eff + s_w)
                 cost += cfg.w_wall_lin * s_w + cfg.w_imp * s_w * (self.X[3, k] ** 2)
 
-            # Kamm's circle: a_long^2 + a_lat^2 <= (mu * g)^2 + slack
             a_lat_k = (self.X[3, k] ** 2) * ca.tan(self.X[4, k]) / cfg.wheelbase
             self.opti.subject_to(a_k**2 + a_lat_k**2 <= a_fric_sq + self.S[k])
-
-            # Hard motor power curve: a * (v + eps) <= P_max / m
             self.opti.subject_to(a_k * (self.X[3, k] + 0.1) <= cfg.power_to_mass)
 
-        # Terminal stage (k = N)
         e_c_N, e_l_N, e_psi_N = contouring_terms(self.X[:, self.N], self.Theta[self.N])
         circle_ecs_N = circle_lateral_errors(self.X[:, self.N], self.Theta[self.N])
         cushion_N = sum(wall_cushion(ec_j, self.X[3, self.N]) for ec_j in circle_ecs_N) / n_circles
@@ -298,7 +288,6 @@ class KinematicMPCC:
             self.opti.subject_to(ec_j <= w_eff + s_w_N)
             self.opti.subject_to(-ec_j <= w_eff + s_w_N)
 
-        # Delay-adjusted terminal Anti-ICS braking envelope
         v_N = self.X[3, self.N]
         d_visible_N = self.P_theta_frontier - (self.Theta[self.N] + cfg.front_reach)
         self.opti.subject_to(
@@ -323,14 +312,12 @@ class KinematicMPCC:
 
         self.opti.minimize(cost)
 
-        # Hard dynamics & initial conditions
         self.opti.subject_to(self.X[:, 0] == self.P_x0)
         self.opti.subject_to(self.Theta[0] == self.P_theta0)
         for k in range(self.N):
             self.opti.subject_to(self.X[:, k + 1] == self.rk4(self.X[:, k], self.U[:, k]))
             self.opti.subject_to(self.Theta[k + 1] == self.Theta[k] + self.V_theta[k] * cfg.dt)
 
-        # Hard box constraints on states, controls, virtual speed, and slack non-negativity
         self.opti.subject_to(self.opti.bounded(cfg.min_speed, self.X[3, :], cfg.max_speed))
         self.opti.subject_to(self.opti.bounded(-cfg.max_steer, self.X[4, :], cfg.max_steer))
         self.opti.subject_to(self.opti.bounded(cfg.max_brake, self.U[0, :], cfg.max_accel))
@@ -353,6 +340,22 @@ class KinematicMPCC:
         self._prev_U: np.ndarray | None = None
         self._prev_Theta: np.ndarray | None = None
         self._prev_V_theta: np.ndarray | None = None
+
+    def get_warm_start(self) -> dict[str, np.ndarray | None]:
+        return {
+            "X": self._prev_X,
+            "U": self._prev_U,
+            "Theta": self._prev_Theta,
+            "V_theta": self._prev_V_theta,
+        }
+
+    def set_warm_start(self, ws: dict[str, np.ndarray | None] | None) -> None:
+        if not ws:
+            return
+        self._prev_X = ws.get("X")
+        self._prev_U = ws.get("U")
+        self._prev_Theta = ws.get("Theta")
+        self._prev_V_theta = ws.get("V_theta")
 
     def solve(
         self,

@@ -1,9 +1,11 @@
 """
-Stage 4 Visualization: 2D Track + 3-Circle Footprint + Live LOS Frontier & MPCC Horizon,
-Telemetry (v vs v_theta, steer, accel + power curve), and optional Live Kamm's Circle (G-G).
-Depends on `config.py` and `sim.py`.
+Stage 4 Visualization: Live-Streaming & Playback 2D Track + 3-Circle Footprint +
+LOS Frontier & MPCC Horizon, Telemetry, and optional Kamm's Circle (G-G).
+Depends on `config.py`, `sim.py`, and `save_load.py`.
 """
 
+import argparse
+import itertools
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
@@ -11,7 +13,8 @@ from matplotlib.patches import Circle, Polygon
 from matplotlib.gridspec import GridSpec
 
 from config import SimConfig
-from sim import get_car_circles, run_simulation
+from save_load import LiveSimBuffer
+from sim import get_car_circles, start_live_simulation
 
 FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "EBRAKE"}
 
@@ -28,27 +31,19 @@ def car_polygon_points(x: float, y: float, psi: float, length: float = 3.2, widt
     return corners_local @ rot.T + np.array([x, y])
 
 
-def animate_results(res: dict, show_kamm_circle: bool = False) -> None:
-    cfg: SimConfig = res["cfg"]
-    t = res["time"]
-    track = res["track"]
+def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False) -> None:
+    is_live = isinstance(source, LiveSimBuffer)
+    cfg: SimConfig = source.cfg if is_live else source["cfg"]
+    track = source.track if is_live else source["track"]
+    periodic = source.periodic if is_live else source["periodic"]
+    track_len = source.track_length if is_live else source["track_length"]
+    n_total = source.n_steps if is_live else len(source["time"])
+    t_all = source.time if is_live else source["time"]
+    init_pose = source.states[0, :3] if is_live else source["states"][0, :3]
+
     center, left_wall, right_wall = track["center"], track["left"], track["right"]
-    periodic = res["periodic"]
-    track_len = res["track_length"]
-    states = res["states"]
-    controls = res["controls"]
-    v_theta = res["v_theta"]
-    progress = res["progress"]
-    ref_proj = res["ref_proj"]
-    preds = res["predictions"]
-    a_lat = res["a_lat"]
-    a_long = controls[:, 0]
-    solve_ms = res["solve_times_ms"]
-    frontier_xy = res["frontier_xy"]
-    d_visible = res["d_visible"]
-    min_clearance = res["min_clearance"]
-    failsafe_mode = res["failsafe_mode"]
     a_fric = cfg.mu * cfg.g
+    max_steer_deg = np.rad2deg(cfg.max_steer)
 
     fig = plt.figure(figsize=(14, 8), layout="constrained")
     fig.canvas.manager.set_window_title(f"Stage 4: Anti-ICS MPCC + 3-Circle Footprint ({cfg.track_type})")
@@ -73,12 +68,11 @@ def animate_results(res: dict, show_kamm_circle: bool = False) -> None:
     (proj_link,) = ax_map.plot([], [], ":", color="magenta", lw=1.0)
     (proj_dot,) = ax_map.plot([], [], "o", color="magenta", ms=4, zorder=6)
 
-    car_patch = Polygon(car_polygon_points(*states[0, :3]), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=5)
+    car_patch = Polygon(car_polygon_points(*init_pose), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=5)
     ax_map.add_patch(car_patch)
 
-    init_circles = get_car_circles(*states[0, :3], cfg)
     circle_patches = []
-    for idx, (cx, cy) in enumerate(init_circles):
+    for idx, (cx, cy) in enumerate(get_car_circles(*init_pose, cfg)):
         cp = Circle(
             (cx, cy), cfg.circle_radius, fc="none", ec="#17becf", lw=1.2, ls="--", zorder=6,
             label="3-circle footprint" if idx == 0 else None,
@@ -100,45 +94,48 @@ def animate_results(res: dict, show_kamm_circle: bool = False) -> None:
     hud_text = ax_map.text(0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=8.2)
 
     # Right column: Speed (v vs v_theta), Steering Angle, Acceleration + Power Curve
+    t_end = max(cfg.dt, n_total * cfg.dt)
     ax_v = fig.add_subplot(gs[0:2, 1])
-    ax_v.plot(t, states[:-1, 3], color="#1f77b4", lw=1.5, label="v")
-    ax_v.plot(t, v_theta, color="#ff7f0e", ls="--", lw=1.3, label="v_theta")
+    (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=1.5, label="v")
+    (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=1.3, label="v_theta")
     cursor_v = ax_v.axvline(0, color="red", lw=1.0)
+    ax_v.set_xlim(0.0, t_end)
+    ax_v.set_ylim(-0.5, cfg.max_speed * 1.05)
     ax_v.set_ylabel("Speed [m/s]")
     ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
     ax_v.legend(loc="lower right", fontsize=8)
 
     ax_delta = fig.add_subplot(gs[2:4, 1], sharex=ax_v)
-    steer_deg = np.rad2deg(states[:-1, 4])
-    max_steer_deg = np.rad2deg(cfg.max_steer)
-    ax_delta.plot(t, steer_deg, color="#2ca02c", lw=1.5, label="delta")
+    (steer_line,) = ax_delta.plot([], [], color="#2ca02c", lw=1.5, label="delta")
     ax_delta.axhline(max_steer_deg, color="red", ls=":", lw=1.0)
     ax_delta.axhline(-max_steer_deg, color="red", ls=":", lw=1.0)
     cursor_delta = ax_delta.axvline(0, color="red", lw=1.0)
+    ax_delta.set_ylim(-max_steer_deg * 1.15, max_steer_deg * 1.15)
     ax_delta.set_ylabel("Steer [deg]")
     ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
     ax_a = fig.add_subplot(gs[4:6, 1], sharex=ax_v)
-    power_cap = np.minimum(cfg.max_accel, cfg.power_to_mass / (states[:-1, 3] + 0.1))
-    ax_a.plot(t, a_long, color="#d62728", lw=1.5, label="a_long")
-    ax_a.plot(t, power_cap, color="purple", ls="--", lw=1.0, label="power limit")
+    (a_line,) = ax_a.plot([], [], color="#d62728", lw=1.5, label="a_long")
+    (power_line,) = ax_a.plot([], [], color="purple", ls="--", lw=1.0, label="power limit")
     ax_a.axhline(cfg.max_brake, color="red", ls=":", lw=1.0)
     cursor_a = ax_a.axvline(0, color="red", lw=1.0)
+    ax_a.set_ylim(cfg.max_brake * 1.15, cfg.max_accel * 1.15)
     ax_a.set_ylabel("Accel [m/s²]")
     ax_a.set_xlabel("Time [s]")
     ax_a.grid(True, alpha=0.3)
     ax_a.legend(loc="lower right", fontsize=8)
 
     # Optional bottom-left: Live Kamm's Circle (G-G Diagram)
+    gg_all_line = None
     gg_trail = None
     gg_dot = None
     if show_kamm_circle:
         ax_gg = fig.add_subplot(gs[3:5, 0])
         fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
         ax_gg.add_patch(fric_circle)
-        ax_gg.plot(a_lat, a_long, color="lightgray", lw=0.8, alpha=0.7)
+        (gg_all_line,) = ax_gg.plot([], [], color="lightgray", lw=0.8, alpha=0.7)
         (gg_trail,) = ax_gg.plot([], [], color="#1f77b4", lw=1.5)
         (gg_dot,) = ax_gg.plot([], [], "o", color="#d62728", ms=7, zorder=6)
 
@@ -155,10 +152,76 @@ def animate_results(res: dict, show_kamm_circle: bool = False) -> None:
         ax_gg.set_ylabel("a_long [m/s²]")
         ax_gg.legend(loc="upper right", fontsize=8)
 
-    def update(frame: int):
+    play = {"frame": 0, "paused": False, "last_plotted": 0}
+
+    def on_key(event):
+        n_ready = source.status()[0] if is_live else n_total
+        if event.key == " ":
+            play["paused"] = not play["paused"]
+        elif event.key == "right" and n_ready > 0:
+            play["frame"] = min(play["frame"] + 10, n_ready - 1)
+        elif event.key == "left" and n_ready > 0:
+            play["frame"] = max(play["frame"] - 10, 0)
+
+    def on_close(_event):
+        if is_live:
+            source.request_stop()
+
+    fig.canvas.mpl_connect("key_press_event", on_key)
+    fig.canvas.mpl_connect("close_event", on_close)
+
+    def update(_tick: int):
+        if is_live:
+            n_ready, done, err = source.status()
+            states = source.states
+            controls = source.controls
+            v_theta = source.v_theta
+            progress = source.progress
+            ref_proj = source.ref_proj
+            preds = source.predictions
+            a_lat = source.a_lat
+            solve_ms = source.solve_times_ms
+            frontier_xy = source.frontier_xy
+            d_visible = source.d_visible
+            min_clearance = source.min_clearance
+            failsafe_mode = source.failsafe_mode
+        else:
+            n_ready, done, err = n_total, True, None
+            states = source["states"]
+            controls = source["controls"]
+            v_theta = source["v_theta"]
+            progress = source["progress"]
+            ref_proj = source["ref_proj"]
+            preds = source["predictions"]
+            a_lat = source["a_lat"]
+            solve_ms = source["solve_times_ms"]
+            frontier_xy = source["frontier_xy"]
+            d_visible = source["d_visible"]
+            min_clearance = source["min_clearance"]
+            failsafe_mode = source["failsafe_mode"]
+
+        if n_ready == 0:
+            status_msg = f"ERROR: {err}" if err else f"Generating step 0/{n_total}..."
+            hud_text.set_text(status_msg)
+            return (hud_text,)
+
+        if n_ready != play["last_plotted"]:
+            ts = t_all[:n_ready]
+            vs = states[:n_ready, 3]
+            v_line.set_data(ts, vs)
+            vt_line.set_data(ts, v_theta[:n_ready])
+            steer_line.set_data(ts, np.rad2deg(states[:n_ready, 4]))
+            a_line.set_data(ts, controls[:n_ready, 0])
+            power_line.set_data(ts, np.minimum(cfg.max_accel, cfg.power_to_mass / (vs + 0.1)))
+            if show_kamm_circle:
+                gg_all_line.set_data(a_lat[:n_ready], controls[:n_ready, 0])
+            play["last_plotted"] = n_ready
+
+        frame = min(play["frame"], n_ready - 1)
         x, y, psi, v, _ = states[frame]
         xr, yr = ref_proj[frame]
         fx, fy = frontier_xy[frame]
+        a_long_f = controls[frame, 0]
 
         car_patch.set_xy(car_polygon_points(x, y, psi))
         for cp, (cx, cy) in zip(circle_patches, get_car_circles(x, y, psi, cfg)):
@@ -171,50 +234,94 @@ def animate_results(res: dict, show_kamm_circle: bool = False) -> None:
         proj_dot.set_data([xr], [yr])
         proj_link.set_data([x, xr], [y, yr])
 
-        t_now = t[frame]
+        t_now = t_all[frame]
         cursor_v.set_xdata([t_now, t_now])
         cursor_delta.set_xdata([t_now, t_now])
         cursor_a.set_xdata([t_now, t_now])
 
         artists = [
             car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
-            proj_dot, proj_link, cursor_v, cursor_delta, cursor_a, hud_text,
+            proj_dot, proj_link, v_line, vt_line, steer_line, a_line, power_line,
+            cursor_v, cursor_delta, cursor_a, hud_text,
         ]
         if show_kamm_circle:
             start_idx = max(0, frame - 25)
-            gg_trail.set_data(a_lat[start_idx : frame + 1], a_long[start_idx : frame + 1])
-            gg_dot.set_data([a_lat[frame]], [a_long[frame]])
-            artists.extend([gg_trail, gg_dot])
+            gg_trail.set_data(a_lat[start_idx : frame + 1], controls[start_idx : frame + 1, 0])
+            gg_dot.set_data([a_lat[frame]], [a_long_f])
+            artists.extend([gg_all_line, gg_trail, gg_dot])
 
-        a_tot = np.hypot(a_long[frame], a_lat[frame])
+        a_tot = np.hypot(a_long_f, a_lat[frame])
         fs_label = FAILSAFE_LABELS[int(failsafe_mode[frame])]
         dist_str = (
             f"dist = {progress[frame]:5.1f} m (lap {progress[frame] / track_len:.2f})"
             if periodic
             else f"dist = {progress[frame]:4.1f}/{track_len:.1f} m"
         )
+        gen_tag = "" if done else f" | LIVE {n_ready}/{n_total}"
+        if play["paused"]:
+            gen_tag += " [PAUSED]"
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | LOS = {d_visible[frame]:4.1f}/{cfg.vis_range:.0f} m\n"
+            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | LOS = {d_visible[frame]:4.1f}/{cfg.vis_range:.0f} m{gen_tag}\n"
             f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | mode = {fs_label} | solve = {solve_ms[frame]:4.1f} ms"
         )
+
+        if not play["paused"]:
+            if frame < n_ready - 1:
+                play["frame"] = frame + 1
+            elif done:
+                play["frame"] = 0
+
         return tuple(artists)
 
-    anim = FuncAnimation(fig, update, frames=len(t), interval=int(cfg.dt * 1000), blit=False, repeat=True)
+    anim = FuncAnimation(
+        fig, update, frames=itertools.count(), interval=int(cfg.dt * 1000),
+        blit=False, cache_frame_data=False,
+    )
     plt.show()
     return anim
 
 
 if __name__ == "__main__":
-    print("Running Stage 4 Anti-ICS MPCC simulation...")
-    results = run_simulation()
-    cfg = results["cfg"]
-    a_tot = np.hypot(results["controls"][:, 0], results["a_lat"])
-    laps = results["progress"][-1] / results["track_length"]
-    n_col = int(np.sum(results["collisions"]))
-    print(
-        f"Done ({cfg.track_type}). Dist: {results['progress'][-1]:.1f} m ({laps:.2f} laps) | "
-        f"Min 3-circle clr: {np.min(results['min_clearance']):+.3f} m (col={n_col}) | "
-        f"Peak |a|: {np.max(a_tot):.2f}/{cfg.mu * cfg.g:.2f} m/s^2 | "
-        f"Mean solve: {np.mean(results['solve_times_ms']):.2f} ms"
+    parser = argparse.ArgumentParser(description="Stage 4 Live & Resumable MPCC Visualizer")
+    parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
+    parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
+    parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
+    parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
+    parser.add_argument("--track", type=str, default=None, help="Track type: blind_loop, dead_end, rectangle, figure8")
+    parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
+    parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
+    parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel")
+    args = parser.parse_args()
+
+    cfg = SimConfig()
+    if args.track is not None:
+        cfg.track_type = args.track
+
+    save_path = None if args.no_save else (args.save or args.load or "sim_save.npz")
+    buf, worker = start_live_simulation(
+        cfg=cfg,
+        save_path=save_path,
+        resume_from=args.load,
+        target_duration=args.duration,
+        save_every=args.save_every,
+        generate=not args.no_resume,
     )
-    animate_results(results)
+
+    animate_results(buf, show_kamm_circle=args.kamm)
+
+    if worker is not None:
+        buf.request_stop()
+        worker.join(timeout=5.0)
+
+    res = buf.to_dict()
+    if len(res["time"]) > 0:
+        a_tot = np.hypot(res["controls"][:, 0], res["a_lat"])
+        laps = res["progress"][-1] / res["track_length"]
+        n_col = int(np.sum(res["collisions"]))
+        print(
+            f"Stopped/Done ({res['cfg'].track_type}, {len(res['time'])}/{buf.n_steps} steps). "
+            f"Dist: {res['progress'][-1]:.1f} m ({laps:.2f} laps) | "
+            f"Min 3-circle clr: {np.min(res['min_clearance']):+.3f} m (col={n_col}) | "
+            f"Peak |a|: {np.max(a_tot):.2f}/{res['cfg'].mu * res['cfg'].g:.2f} m/s^2 | "
+            f"Mean solve: {np.mean(res['solve_times_ms']):.2f} ms"
+        )
