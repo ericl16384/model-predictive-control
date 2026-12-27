@@ -1,4 +1,4 @@
-# Learning MPC in simulation to be applied later to hardware
+# ericl16384/model-predictive-control
 
 ## Challenge Statement
 
