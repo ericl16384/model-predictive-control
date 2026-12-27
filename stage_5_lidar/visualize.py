@@ -1,7 +1,8 @@
 """
-Stage 4 Visualization: Live-Streaming & Playback 2D Track + 3-Circle Footprint +
-LOS Frontier & MPCC Horizon, Telemetry, and optional Kamm's Circle (G-G).
-Depends on `config.py`, `sim.py`, and `save_load.py`.
+Stage 5 Visualization: Live-Streaming & Playback 2D Track + Log-Odds Occupancy Grid
+(Grayscale with Green Free / Red Blocked Tints) + Current LiDAR Intersections +
+3-Circle Footprint + Map Frontier & MPCC Horizon, Telemetry, and optional Kamm's Circle.
+Depends on `config.py`, `world.py`, `sim.py`, and `save_load.py`.
 """
 
 import argparse
@@ -16,6 +17,7 @@ from matplotlib.gridspec import GridSpec
 from config import SimConfig
 from save_load import LiveSimBuffer
 from sim import get_car_circles, start_live_simulation
+from world import OccupancyGrid
 
 FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "EBRAKE"}
 
@@ -46,36 +48,48 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     a_fric = cfg.mu * cfg.g
     max_steer_deg = np.rad2deg(cfg.max_steer)
 
+    # Local occupancy grid replayed in sync with the active playback frame
+    vis_grid = OccupancyGrid.from_track(cfg, track)
+    vis_grid.mark_footprint_free(*init_pose)
+
     fig = plt.figure(figsize=(14, 8), layout="constrained")
-    fig.canvas.manager.set_window_title(f"Stage 4: Anti-ICS MPCC + 3-Circle Footprint ({cfg.track_type})")
+    fig.canvas.manager.set_window_title(f"Stage 5: LiDAR Log-Odds Grid + MPCC ({cfg.track_type})")
     gs = GridSpec(6, 2, width_ratios=[1.7, 1.0], figure=fig)
 
-    # Left column: 2D Track + Corridor + 3-Circle Footprint + Live LOS Frontier & Horizon
+    # Left column: Occupancy Grid + Track + Current LiDAR Hits + 3-Circle Footprint + Horizon
     ax_map = fig.add_subplot(gs[0:3, 0] if show_kamm_circle else gs[:, 0])
-    ax_map.plot(center[:, 0], center[:, 1], "--", color="gray", lw=1.2, label="Centerline")
-    ax_map.plot(left_wall[:, 0], left_wall[:, 1], "-", color="#d62728", lw=1.2, alpha=0.75, label="Corridor")
-    ax_map.plot(right_wall[:, 0], right_wall[:, 1], "-", color="#d62728", lw=1.2, alpha=0.75)
+    occ_img = ax_map.imshow(
+        vis_grid.to_rgb(),
+        origin="lower",
+        extent=vis_grid.extent,
+        interpolation="nearest",
+        zorder=1,
+    )
+
+    ax_map.plot(center[:, 0], center[:, 1], "--", color="#444444", lw=1.0, alpha=0.65, zorder=2, label="Centerline")
+    ax_map.plot(left_wall[:, 0], left_wall[:, 1], "-", color="#222222", lw=1.0, alpha=0.45, zorder=2, label="True walls")
+    ax_map.plot(right_wall[:, 0], right_wall[:, 1], "-", color="#222222", lw=1.0, alpha=0.45, zorder=2)
     if not periodic:
         ax_map.plot(
             [left_wall[-1, 0], right_wall[-1, 0]],
             [left_wall[-1, 1], right_wall[-1, 1]],
-            "-", color="#d62728", lw=2.2,
+            "-", color="#222222", lw=1.6, alpha=0.55, zorder=2,
         )
 
-    (trail_line,) = ax_map.plot([], [], "-", color="#1f77b4", lw=2.0, label="Driven")
-    (horizon_line,) = ax_map.plot([], [], "-o", color="#ff7f0e", lw=2.0, ms=3, label="MPCC horizon")
-    (los_line,) = ax_map.plot([], [], "-.", color="#17becf", lw=1.6, alpha=0.9, label="LOS sightline")
-    (frontier_dot,) = ax_map.plot([], [], "*", color="#e377c2", mec="black", mew=0.6, ms=10, zorder=7, label="LOS frontier")
-    (proj_link,) = ax_map.plot([], [], ":", color="magenta", lw=1.0)
+    (trail_line,) = ax_map.plot([], [], "-", color="#1f77b4", lw=2.0, zorder=4, label="Driven")
+    (horizon_line,) = ax_map.plot([], [], "-o", color="#ff7f0e", lw=2.0, ms=3, zorder=5, label="MPCC horizon")
+    (lidar_hits_plot,) = ax_map.plot([], [], ".", color="#ff1a1a", ms=3.0, mew=0, zorder=7, label="LiDAR hits")
+    (frontier_dot,) = ax_map.plot([], [], "*", color="#e377c2", mec="black", mew=0.6, ms=10, zorder=8, label="Map frontier")
+    (proj_link,) = ax_map.plot([], [], ":", color="magenta", lw=1.0, zorder=5)
     (proj_dot,) = ax_map.plot([], [], "o", color="magenta", ms=4, zorder=6)
 
-    car_patch = Polygon(car_polygon_points(*init_pose), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=5)
+    car_patch = Polygon(car_polygon_points(*init_pose), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=6)
     ax_map.add_patch(car_patch)
 
     circle_patches = []
     for idx, (cx, cy) in enumerate(get_car_circles(*init_pose, cfg)):
         cp = Circle(
-            (cx, cy), cfg.circle_radius, fc="none", ec="#17becf", lw=1.2, ls="--", zorder=6,
+            (cx, cy), cfg.circle_radius, fc="none", ec="#17becf", lw=1.2, ls="--", zorder=7,
             label="3-circle footprint" if idx == 0 else None,
         )
         ax_map.add_patch(cp)
@@ -88,11 +102,15 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_map.set_aspect("equal", adjustable="box")
     if show_kamm_circle:
         ax_map.set_anchor("N")
-    ax_map.grid(True, alpha=0.3)
+    ax_map.grid(True, alpha=0.25)
     ax_map.set_xlabel("x [m]")
     ax_map.set_ylabel("y [m]")
-    ax_map.legend(loc="upper right", fontsize=7.5, ncol=2)
-    hud_text = ax_map.text(0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=8.2)
+    ax_map.legend(loc="upper right", fontsize=7.5, ncol=2, framealpha=0.85)
+    hud_text = ax_map.text(
+        0.02, 0.97, "", transform=ax_map.transAxes, va="top", family="monospace", fontsize=8.0,
+        bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="none", alpha=0.78),
+        zorder=9,
+    )
 
     # Right column: Speed (v vs v_theta), Steering Angle, Acceleration + Power Curve
     t_end = max(cfg.dt, n_total * cfg.dt)
@@ -155,8 +173,8 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
     # Collect dynamic artists, mark animated before initial draw, and freeze layout for fast blitting
     all_artists = [
-        car_patch, *circle_patches, trail_line, horizon_line, los_line, frontier_dot,
-        proj_dot, proj_link, v_line, vt_line, steer_line, a_line, power_line,
+        occ_img, car_patch, *circle_patches, trail_line, horizon_line, lidar_hits_plot,
+        frontier_dot, proj_dot, proj_link, v_line, vt_line, steer_line, a_line, power_line,
         cursor_v, cursor_delta, cursor_a, hud_text,
     ]
     if show_kamm_circle:
@@ -168,7 +186,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     fig.canvas.draw()
     fig.set_layout_engine("none")
 
-    play = {"frame": 0, "paused": False, "last_plotted": 0}
+    play = {"frame": 0, "paused": False, "last_plotted": 0, "grid_frame": -1}
     interrupted = {"flag": False}
 
     def on_sigint(_sig, _frame):
@@ -192,6 +210,18 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
 
+    def sync_vis_grid(target_frame: int, origins: np.ndarray, angles: np.ndarray, ranges: np.ndarray, hits: np.ndarray):
+        if target_frame == play["grid_frame"]:
+            return
+        if target_frame < play["grid_frame"]:
+            vis_grid.reset()
+            vis_grid.mark_footprint_free(*init_pose)
+            play["grid_frame"] = -1
+        for idx in range(play["grid_frame"] + 1, target_frame + 1):
+            vis_grid.update_from_polar(origins[idx], angles[idx], ranges[idx], hits[idx])
+        play["grid_frame"] = target_frame
+        occ_img.set_data(vis_grid.to_rgb())
+
     def init():
         return all_artists_tuple
 
@@ -214,6 +244,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             d_visible = source.d_visible
             min_clearance = source.min_clearance
             failsafe_mode = source.failsafe_mode
+            lidar_origins = source.lidar_origins
+            lidar_angles = source.lidar_angles
+            lidar_ranges = source.lidar_ranges
+            lidar_hits = source.lidar_hits
+            mapped_free_area = source.mapped_free_area
         else:
             n_ready, done, err = n_total, True, None
             states = source["states"]
@@ -228,6 +263,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             d_visible = source["d_visible"]
             min_clearance = source["min_clearance"]
             failsafe_mode = source["failsafe_mode"]
+            lidar_origins = source["lidar_origins"]
+            lidar_angles = source["lidar_angles"]
+            lidar_ranges = source["lidar_ranges"]
+            lidar_hits = source["lidar_hits"]
+            mapped_free_area = source["mapped_free_area"]
 
         if n_ready == 0:
             status_msg = f"ERROR: {err}" if err else f"Generating step 0/{n_total}..."
@@ -247,10 +287,22 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             play["last_plotted"] = n_ready
 
         frame = min(play["frame"], n_ready - 1)
+        sync_vis_grid(frame, lidar_origins, lidar_angles, lidar_ranges, lidar_hits)
+
         x, y, psi, v, _ = states[frame]
         xr, yr = ref_proj[frame]
         fx, fy = frontier_xy[frame]
         a_long_f = controls[frame, 0]
+
+        # Current-tick LiDAR ray intersection points only (not historical)
+        hit_mask = lidar_hits[frame]
+        if np.any(hit_mask):
+            ox, oy = lidar_origins[frame]
+            ang_h = lidar_angles[frame, hit_mask]
+            rng_h = lidar_ranges[frame, hit_mask]
+            lidar_hits_plot.set_data(ox + rng_h * np.cos(ang_h), oy + rng_h * np.sin(ang_h))
+        else:
+            lidar_hits_plot.set_data([], [])
 
         car_patch.set_xy(car_polygon_points(x, y, psi))
         for cp, (cx, cy) in zip(circle_patches, get_car_circles(x, y, psi, cfg)):
@@ -258,7 +310,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
         trail_line.set_data(states[: frame + 1, 0], states[: frame + 1, 1])
         horizon_line.set_data(preds[frame, 0, :], preds[frame, 1, :])
-        los_line.set_data([x, fx], [y, fy])
         frontier_dot.set_data([fx], [fy])
         proj_dot.set_data([xr], [yr])
         proj_link.set_data([x, xr], [y, yr])
@@ -284,8 +335,9 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         if play["paused"]:
             gen_tag += " [PAUSED]"
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | LOS = {d_visible[frame]:4.1f}/{cfg.vis_range:.0f} m{gen_tag}\n"
-            f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | mode = {fs_label} | solve = {solve_ms[frame]:4.1f} ms"
+            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | frontier = {d_visible[frame]:4.1f} m{gen_tag}\n"
+            f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | "
+            f"free = {mapped_free_area[frame]:5.0f} m² | mode = {fs_label} | solve = {solve_ms[frame]:4.1f} ms"
         )
 
         if not play["paused"]:
@@ -320,7 +372,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Stage 4 Live & Resumable MPCC Visualizer")
+    parser = argparse.ArgumentParser(description="Stage 5 Live & Resumable LiDAR + MPCC Visualizer")
     parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
     parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
     parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
@@ -362,6 +414,7 @@ if __name__ == "__main__":
         print(
             f"Stopped/Done ({res['cfg'].track_type}, {len(res['time'])}/{buf.n_steps} steps). "
             f"Dist: {res['progress'][-1]:.1f} m ({laps:.2f} laps) | "
+            f"Mapped free: {res['mapped_free_area'][-1]:.1f} m^2 | "
             f"Min 3-circle clr: {np.min(res['min_clearance']):+.3f} m (col={n_col}) | "
             f"Peak |a|: {np.max(a_tot):.2f}/{res['cfg'].mu * res['cfg'].g:.2f} m/s^2 | "
             f"Mean solve: {np.mean(res['solve_times_ms']):.2f} ms"
