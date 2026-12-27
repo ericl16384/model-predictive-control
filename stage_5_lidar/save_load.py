@@ -54,7 +54,7 @@ def save_checkpoint(
     n_completed: int,
     resume_state: dict,
 ) -> None:
-    """Atomically saves simulation logs and exact resume state to a `.npz` file."""
+    """Atomically saves simulation logs (including per-step LiDAR scans) and resume state to `.npz`."""
     path = Path(filepath)
     if path.suffix != ".npz":
         path = path.with_suffix(".npz")
@@ -91,7 +91,14 @@ def save_checkpoint(
         "s_ics": logs["s_ics"][:n_completed],
         "failsafe_mode": logs["failsafe_mode"][:n_completed],
         "converged": logs["converged"][:n_completed],
-        # Exact runner & warm-start resume state
+        # Stage 5: per-step LiDAR scans & mapped area telemetry
+        "lidar_origins": logs["lidar_origins"][:n_completed],
+        "lidar_angles": logs["lidar_angles"][:n_completed],
+        "lidar_ranges": logs["lidar_ranges"][:n_completed],
+        "lidar_hits": logs["lidar_hits"][:n_completed],
+        "mapped_free_area": logs["mapped_free_area"][:n_completed],
+        "mapped_occ_area": logs["mapped_occ_area"][:n_completed],
+        # Exact runner, occupancy grid & warm-start resume state
         "rs_a_prev": np.array(resume_state["a_prev"], dtype=np.float64),
         "rs_v_theta_prev": np.array(resume_state["v_theta_prev"], dtype=np.float64),
         "rs_theta": np.array(resume_state["theta"], dtype=np.float64),
@@ -100,6 +107,7 @@ def save_checkpoint(
         "rs_last_valid_U": _encode_opt(resume_state.get("last_valid_U")),
         "rs_last_valid_X": _encode_opt(resume_state.get("last_valid_X")),
         "rs_last_valid_V_theta": _encode_opt(resume_state.get("last_valid_V_theta")),
+        "rs_occ_log_odds": _encode_opt(resume_state.get("occ_log_odds")),
         "ws_X": _encode_opt(ws.get("X")),
         "ws_U": _encode_opt(ws.get("U")),
         "ws_Theta": _encode_opt(ws.get("Theta")),
@@ -148,6 +156,12 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "s_ics": np.array(d["s_ics"]),
             "failsafe_mode": np.array(d["failsafe_mode"]),
             "converged": np.array(d["converged"]),
+            "lidar_origins": np.array(d["lidar_origins"]),
+            "lidar_angles": np.array(d["lidar_angles"]),
+            "lidar_ranges": np.array(d["lidar_ranges"]),
+            "lidar_hits": np.array(d["lidar_hits"]),
+            "mapped_free_area": np.array(d["mapped_free_area"]),
+            "mapped_occ_area": np.array(d["mapped_occ_area"]),
         }
         resume_state = {
             "a_prev": float(d["rs_a_prev"].item()),
@@ -158,6 +172,7 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "last_valid_U": _decode_opt(d["rs_last_valid_U"]),
             "last_valid_X": _decode_opt(d["rs_last_valid_X"]),
             "last_valid_V_theta": _decode_opt(d["rs_last_valid_V_theta"]),
+            "occ_log_odds": _decode_opt(d["rs_occ_log_odds"]),
             "mpc_warm_start": {
                 "X": _decode_opt(d["ws_X"]),
                 "U": _decode_opt(d["ws_U"]),
@@ -178,6 +193,15 @@ def load_checkpoint(filepath: str | Path) -> dict:
 
 class LiveSimBuffer:
     """Thread-safe preallocated simulation buffer shared between solver thread and visualizer."""
+
+    _STEP_FIELDS = (
+        "controls", "v_theta", "theta", "progress", "ref_proj", "e_c", "e_l",
+        "predictions", "a_lat", "solve_times_ms", "theta_frontier", "frontier_xy",
+        "d_visible", "min_clearance", "collisions", "s_wall_max", "s_ics",
+        "failsafe_mode", "converged",
+        "lidar_origins", "lidar_angles", "lidar_ranges", "lidar_hits",
+        "mapped_free_area", "mapped_occ_area",
+    )
 
     def __init__(
         self,
@@ -217,6 +241,14 @@ class LiveSimBuffer:
         self.failsafe_mode = np.zeros(n_steps, dtype=int)
         self.converged = np.zeros(n_steps, dtype=bool)
 
+        # Stage 5 LiDAR & mapping logs
+        self.lidar_origins = np.zeros((n_steps, 2), dtype=np.float64)
+        self.lidar_angles = np.zeros((n_steps, cfg.lidar_n_rays), dtype=np.float32)
+        self.lidar_ranges = np.zeros((n_steps, cfg.lidar_n_rays), dtype=np.float32)
+        self.lidar_hits = np.zeros((n_steps, cfg.lidar_n_rays), dtype=bool)
+        self.mapped_free_area = np.zeros(n_steps, dtype=np.float64)
+        self.mapped_occ_area = np.zeros(n_steps, dtype=np.float64)
+
         self.n_completed: int = 0
         self.done: bool = False
         self.error: Exception | None = None
@@ -227,12 +259,7 @@ class LiveSimBuffer:
         """Populates the first `n_completed` ticks from a loaded checkpoint."""
         with self.lock:
             self.states[: n_completed + 1] = logs["states"][: n_completed + 1]
-            for name in (
-                "controls", "v_theta", "theta", "progress", "ref_proj", "e_c", "e_l",
-                "predictions", "a_lat", "solve_times_ms", "theta_frontier", "frontier_xy",
-                "d_visible", "min_clearance", "collisions", "s_wall_max", "s_ics",
-                "failsafe_mode", "converged",
-            ):
+            for name in self._STEP_FIELDS:
                 getattr(self, name)[:n_completed] = logs[name][:n_completed]
             self.n_completed = n_completed
 
@@ -251,28 +278,10 @@ class LiveSimBuffer:
         self.stop_event.set()
 
     def _logs_dict(self) -> dict[str, np.ndarray]:
-        return {
-            "states": self.states,
-            "controls": self.controls,
-            "v_theta": self.v_theta,
-            "theta": self.theta,
-            "progress": self.progress,
-            "ref_proj": self.ref_proj,
-            "e_c": self.e_c,
-            "e_l": self.e_l,
-            "predictions": self.predictions,
-            "a_lat": self.a_lat,
-            "solve_times_ms": self.solve_times_ms,
-            "theta_frontier": self.theta_frontier,
-            "frontier_xy": self.frontier_xy,
-            "d_visible": self.d_visible,
-            "min_clearance": self.min_clearance,
-            "collisions": self.collisions,
-            "s_wall_max": self.s_wall_max,
-            "s_ics": self.s_ics,
-            "failsafe_mode": self.failsafe_mode,
-            "converged": self.converged,
-        }
+        out = {"states": self.states}
+        for name in self._STEP_FIELDS:
+            out[name] = getattr(self, name)
+        return out
 
     def save(self, filepath: str | Path, resume_state: dict) -> None:
         with self.lock:
