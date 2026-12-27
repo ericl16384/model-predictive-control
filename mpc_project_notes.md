@@ -51,31 +51,34 @@ Also, the wheel in the kinematic bicycle model must be constrained to a minimum 
   - Never command `opti.debug.value`. Because the unified solver is structurally always-feasible, this ladder acts purely as a safety net for numerical failures or solver timeouts:
   - **Tick $n$:** Nominal MPCC succeeds.
   - **Tick $n+1$ (first failure):** Execute shifted control from tick $n$'s valid plan.
-  - **Tick $n+2+$ (subsequent failures):** Apply Kamm-limited maximum safe braking while tracking the last valid path's steering. Retry nominal `mpc.solve()` on every tick for immediate recovery.
+  - **Tick $n+2+$ (subsequent failures):** Apply Kamm-limited maximum safe braking while tracking the last valid path's steering on a position/arc-length distance basis. Retry nominal `mpc.solve()` on every tick for immediate recovery.
 - **State Estimation & Traction Loss (Future Upgrade, Stage 9):**
   - Use **EKF or UKF** (not linear KF) for nonlinear vehicle kinematics when fusing ICP/LiDAR SLAM with onboard sensors.
   - **Traction-Loss Event Handling:** Detect tire slip via persistent EKF/UKF yaw-rate residuals vs. kinematic $(v/L)\tan\delta$, dynamically drop the solver's $\mu$ estimate toward kinetic friction $\mu_k < \mu_s$, and prioritize yaw stabilization/counter-steering (plus lateral-grip unloading if $|a_{\text{lat}}|$ saturates Kamm's circle).
 
 #### TODOs & Remaining Decisions
 - **TODO:** Thoroughly test the emergency braking and steering failsafe ladder (including forced solver failure / sudden occlusion scenarios).
-- **TODO:** Implement fallback steering tracking on a **position/arc-length distance basis** along the last valid planned path (e.g., spatial lookahead / arc-length projection), *not* by raw time-step indexing—since braking slows the car down relative to the original time-indexed plan.
+- **Done (Stage 4):** Implemented fallback steering tracking on a **position/arc-length distance basis** along the last valid planned path (`compute_ebrake_control` in `sim.py`), rather than raw time-step indexing.
 - **Remaining Decisions:**
   - Frontier/goal-selection policy for path planning (Stage 6).
-  - What is the mathematical proof that eliminates the possibility of an ICS when using d_visible, assuming accurate kinematics?
+  - What is the mathematical proof that eliminates the possibility of an ICS when using `d_visible`, assuming accurate kinematics?
   - How can we weight the varied time step optimization to get efficient pathing while also looking far ahead?
 - **Unreviewed Idea:**
   - Varied time steps, possibly allowing further lookahead by using less compute on open sections. Make the cost function independent of the individual time step sizes. This will allow us to vary the time step sizes without conflicting with the kinematic optimization. Make the individual time steps a solution variable and implement a tiebreaker cost that prefers smoothness of the time steps. To verify that the independence between the kinematic solution and the time step size, implement a tiny cost to varying from a fixed time step size. In that case, the time steps should remain essentially equal to that fixed value. Important: the maximum time horizon must be soft limited using a slack weight such that the other slack weights can be scaled accordingly.
 
-
 #### Tech Stack
 - **Solver (Prototype -> Hardware):** `CasADi` + `IPOPT` (Python) -> port to `acados` for 50--100 Hz real-time execution.
-- **Simulation:** Custom modular `numpy`/`matplotlib` stack with strict dependency order `config.py` -> `mpc.py` -> `sim.py` -> `visualize.py` (extending with `world.py`, `planner.py` in Stages 5--6) -> graduate to **F1TENTH Gym** (2D LiDAR + realistic dynamics + ROS 2 bridge).
+- **Simulation & Visualization:** Custom modular `numpy`/`matplotlib` stack with strict one-way dependency order `config.py` -> `save_load.py` / `mpc.py` -> `sim.py` -> `visualize.py` (extending with `world.py`, `planner.py` in Stages 5--6) -> graduate to **F1TENTH Gym** (2D LiDAR + realistic dynamics + ROS 2 bridge).
+  - **Current Visualization (Stage 4):** Live-streaming `matplotlib` dashboard with blitting (`blit=True`), frozen layout for 1:1 10 FPS playback, graceful terminal `SIGINT` handling, and atomic incremental `.npz` checkpointing/resume via `save_load.py`.
+  - **Visualization Upgrade Possibility (Later Stages, Stage 5--6+):** Once live LiDAR rays, 0.25 m occupancy grids, A* search trees, and Safe Flight Corridors exceed `matplotlib`'s comfort zone, upgrade to:
+    - **Rerun (`rerun-sdk`):** Robotics-native live streaming, 2D/3D maps, LiDAR point clouds, and synced time-series scrubbing with a clean path to ROS 2 / F1TENTH in Stage 9.
+    - **PyQtGraph:** Fast C++/Qt-backed 60 FPS desktop 2D canvas + real-time telemetry plots if staying in a pure Python desktop window.
 
 #### Staged Roadmap
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking a fixed path in CasADi/IPOPT with steering and acceleration bounds.
 2. **Physics & Limits *(Done)*:** Promoted `delta` to state; added steering rate limits, Kamm's circle (with feasibility slack), and motor power curve.
 3. **Cartesian MPCC *(Done)*:** Removed fixed target speed; embedded a smooth periodic cubic B-spline in CasADi to maximize progress `theta` subject to Kamm's circle, the power curve, a strict footprint-offset corridor, and a speed-dependent normalized cubic wall cushion.
-4. **Anti-ICS *(Ready to Implement)*:** Unified always-feasible solver with horizon-scaled exact-penalty slacks, delay-adjusted Anti-ICS braking envelope (geometric LOS frontier), 3-circle collision footprint enforced in MPC and verified in sim, numerical failsafe ladder, plus blind-corner loop and dead-end test maps.
+4. **Anti-ICS *(Implemented — Pending Verification)*:** Unified always-feasible solver with horizon-scaled exact-penalty slacks, delay-adjusted Anti-ICS braking envelope (geometric LOS frontier), 3-circle collision footprint enforced in MPC and verified in sim, numerical failsafe ladder (with arc-length-tracked fallback steering), blind-corner loop and dead-end test maps, plus live-streaming blitted visualization and incremental `.npz` save/resume (`save_load.py`).
 5. **LiDAR:** Build a map from LiDAR data as the car drives. Make sure that we differentiate between safe areas, blocked areas, and unknown areas.
 6. **A\*:** Branching road network with dead ends, 2D A* with hysteresis, zero-rebuild parameterized cubic B-spline, axis-aligned Safe Flight Corridors (`A_k p_k <= b_k`).
 7. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, and tight recovery maneuvers.
