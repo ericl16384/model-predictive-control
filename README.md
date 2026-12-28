@@ -74,3 +74,4 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 - Visualize emergency braking: on steps when EBRAKE is activated, render the path the car has followed in bright red (not the red used for regular braking) instead of in blue, with twice the line weight as normal path. Also make the zlevel such that it displays on top of the path, and also on top of the remaining mpc solution.
 - Visualize active vis grad: render the green perpendicular line on every step the car has already driven, and render it underneath the existing blue path line.
 - How should the SFC seeds be placed on the initial solver step (when no path has been generated)?
+- In stage 7, why does the car like to take turns so slow and tight (even with SFCs disabled)?
