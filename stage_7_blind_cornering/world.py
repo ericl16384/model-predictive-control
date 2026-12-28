@@ -890,9 +890,6 @@ def build_local_bspline(
             hi = d_l - pad
             lo = -(d_r - pad)
             if hi > lo:
-                lat_min[i] = min(0.0, lo) if lo > 0.0 else lo
-                lat_max[i] = max(0.0, hi) if hi < 0.0 else hi
-                # Only allow shifting inside [lo, hi] if 0 is feasible or center inside [lo, hi]
                 lat_min[i] = lo
                 lat_max[i] = hi
                 movable[i] = True
