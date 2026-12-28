@@ -41,68 +41,24 @@ def build_rk4_integrator(wheelbase: float, dt: float) -> ca.Function:
     return ca.Function("rk4_step", [x, u], [x_next])
 
 
-def _sx_bspline3_basis_and_deriv(s: ca.SX) -> tuple[ca.SX, ca.SX]:
-    """C2 uniform cubic B-spline basis N3(s) and derivative dN3/ds on s in [0, 4]."""
-    b0 = (s**3) / 6.0
-    db0 = 0.5 * (s**2)
-    b1 = (-3.0 * s**3 + 12.0 * s**2 - 12.0 * s + 4.0) / 6.0
-    db1 = (-9.0 * s**2 + 24.0 * s - 12.0) / 6.0
-    b2 = (3.0 * s**3 - 24.0 * s**2 + 60.0 * s - 44.0) / 6.0
-    db2 = (9.0 * s**2 - 48.0 * s + 60.0) / 6.0
-    u4 = 4.0 - s
-    b3 = (u4**3) / 6.0
-    db3 = -0.5 * (u4**2)
-
-    b = ca.if_else(
-        s < 0.0, 0.0,
-        ca.if_else(
-            s < 1.0, b0,
-            ca.if_else(
-                s < 2.0, b1,
-                ca.if_else(
-                    s < 3.0, b2,
-                    ca.if_else(s <= 4.0, b3, 0.0),
-                ),
-            ),
-        ),
-    )
-    db = ca.if_else(
-        s < 0.0, 0.0,
-        ca.if_else(
-            s < 1.0, db0,
-            ca.if_else(
-                s < 2.0, db1,
-                ca.if_else(
-                    s < 3.0, db2,
-                    ca.if_else(s <= 4.0, db3, 0.0),
-                ),
-            ),
-        ),
-    )
-    return b, db
-
-
 def build_bspline2d_fn(M: int) -> ca.Function:
     """
-    Compact SX Function evaluating a 2D uniform cubic B-spline from `P_ctrl` (2, M) at scalar `u`
-    with C1 linear extrapolation outside [0, M - 3]. Returns (x, y, dx_du, dy_du).
+    Evaluates a 2D uniform cubic B-spline from `P_ctrl` (2, M) at scalar `u` via CasADi's
+    native parametric `ca.bspline`, with C1 linear extrapolation outside [0, M - 3].
+    Returns (x, y, dx_du, dy_du).
     """
-    P_ctrl = ca.SX.sym("P_ctrl", 2, M)
-    u = ca.SX.sym("u", 1)
     u_max = float(M - 3)
+    knots = [np.arange(-3, M + 1, dtype=float).tolist()]
+
+    P_ctrl = ca.MX.sym("P_ctrl", 2, M)
+    u_s = ca.MX.sym("u_s", 1)
+    p_s = ca.bspline(u_s, ca.vec(P_ctrl), knots, [3], 2)
+    dp_s = ca.jacobian(p_s, u_s)
+    raw_fn = ca.Function("bspline2d_raw", [P_ctrl, u_s], [p_s, dp_s])
+
+    u = ca.MX.sym("u", 1)
     u_c = ca.fmin(ca.fmax(u, 0.0), u_max)
-
-    B_list = []
-    dB_list = []
-    for i in range(M):
-        b_i, db_i = _sx_bspline3_basis_and_deriv(u_c - (i - 3.0))
-        B_list.append(b_i)
-        dB_list.append(db_i)
-
-    B = ca.vertcat(*B_list)
-    dB = ca.vertcat(*dB_list)
-    pos_in = ca.mtimes(P_ctrl, B)
-    dpos_in = ca.mtimes(P_ctrl, dB)
+    pos_in, dpos_in = raw_fn(P_ctrl, u_c)
 
     p0 = (P_ctrl[:, 0] + 4.0 * P_ctrl[:, 1] + P_ctrl[:, 2]) / 6.0
     dp0 = 0.5 * (P_ctrl[:, 2] - P_ctrl[:, 0])
@@ -119,19 +75,14 @@ def build_bspline2d_fn(M: int) -> ca.Function:
 
 def build_bspline1d_fn(M_v: int) -> ca.Function:
     """
-    Compact SX Function evaluating a 1D uniform cubic B-spline from `P_vcap` (M_v,) at scalar `u`
-    clamped to [0, M_v - 3]. Returns scalar v_cap.
+    Evaluates a 1D uniform cubic B-spline from `P_vcap` (M_v,) at scalar `u` clamped to
+    [0, M_v - 3] via CasADi's native parametric `ca.bspline`. Returns scalar v_cap.
     """
-    P_vcap = ca.SX.sym("P_vcap", M_v)
-    u = ca.SX.sym("u", 1)
+    knots = [np.arange(-3, M_v + 1, dtype=float).tolist()]
+    P_vcap = ca.MX.sym("P_vcap", M_v)
+    u = ca.MX.sym("u", 1)
     u_c = ca.fmin(ca.fmax(u, 0.0), float(M_v - 3))
-
-    B_list = []
-    for i in range(M_v):
-        b_i, _ = _sx_bspline3_basis_and_deriv(u_c - (i - 3.0))
-        B_list.append(b_i)
-
-    vcap = ca.dot(P_vcap, ca.vertcat(*B_list))
+    vcap = ca.bspline(u_c, P_vcap, knots, [3], 1)
     return ca.Function("bspline1d_eval", [P_vcap, u], [vcap])
 
 
@@ -322,8 +273,11 @@ class KinematicMPCC:
     - Soft Kamm's friction circle.
     """
 
-    def __init__(self, cfg: SimConfig):
+    def __init__(self, cfg: SimConfig, spline: ReferenceSpline | None = None):
+        if not cfg.use_sfcs and spline is None:
+            raise ValueError("KinematicMPCC requires `spline` when cfg.use_sfcs is False.")
         self.cfg = cfg
+        self.spline = spline
         self.N = cfg.horizon
         self.M = cfg.bspline_n_ctrl
         self.K_max = cfg.sfc_k_max
@@ -357,8 +311,10 @@ class KinematicMPCC:
         self.P_sfc_b = self.opti.parameter(self.K_max, self.N)
         self.P_vcap = self.opti.parameter(self.M_v)
         self.P_g_vis = self.opti.parameter(2)
+        self.P_s_start = self.opti.parameter(1)
 
         a_fric_sq = (cfg.mu * cfg.g) ** 2
+        pad_total = cfg.circle_radius + cfg.wall_hard_pad
         n_circles = len(cfg.circle_offsets)
 
         def contouring_terms(x_k, theta_k):
@@ -375,26 +331,46 @@ class KinematicMPCC:
             e_psi = 1.0 - (ca.cos(x_k[2]) * cos_phi + ca.sin(x_k[2]) * sin_phi)
             return e_c, e_l, e_psi
 
-        def sfc_terms_and_constraints(x_k, knot_idx):
-            """Applies K_max half-space SFC constraints & C2 cubic cushion to all 3 circles at knot k >= 1."""
+        def sfc_terms_and_constraints(x_k, theta_k, knot_idx):
+            """Applies SFC half-spaces (or Stage 6 spline-corridor walls if use_sfcs=False) to all 3 circles."""
             cos_psi = ca.cos(x_k[2])
             sin_psi = ca.sin(x_k[2])
             d_margin = cfg.wall_margin_base + cfg.wall_margin_tau * x_k[3]
             s_w = self.S_wall[knot_idx]
 
             cushion = 0
-            for d_j in cfg.circle_offsets:
-                cx = x_k[0] + d_j * cos_psi
-                cy = x_k[1] + d_j * sin_psi
-                for face_i in range(self.K_max):
-                    ax_i = self.P_sfc_Ax[face_i, knot_idx]
-                    ay_i = self.P_sfc_Ay[face_i, knot_idx]
-                    b_i = self.P_sfc_b[face_i, knot_idx]
-                    lhs = ax_i * cx + ay_i * cy
-                    self.opti.subject_to(lhs <= b_i + s_w)
-                    d_clr = b_i - lhs
-                    pen = ca.fmax(0.0, d_margin - d_clr) / d_margin
-                    cushion += (cfg.w_wall / n_circles) * (pen**3)
+            if cfg.use_sfcs:
+                for d_j in cfg.circle_offsets:
+                    cx = x_k[0] + d_j * cos_psi
+                    cy = x_k[1] + d_j * sin_psi
+                    for face_i in range(self.K_max):
+                        ax_i = self.P_sfc_Ax[face_i, knot_idx]
+                        ay_i = self.P_sfc_Ay[face_i, knot_idx]
+                        b_i = self.P_sfc_b[face_i, knot_idx]
+                        lhs = ax_i * cx + ay_i * cy
+                        self.opti.subject_to(lhs <= b_i + s_w)
+                        d_clr = b_i - lhs
+                        pen = ca.fmax(0.0, d_margin - d_clr) / d_margin
+                        cushion += (cfg.w_wall / n_circles) * (pen**3)
+            else:
+                s_glob = self.P_s_start + theta_k
+                for d_j in cfg.circle_offsets:
+                    cx = x_k[0] + d_j * cos_psi
+                    cy = x_k[1] + d_j * sin_psi
+                    th_j = s_glob + d_j
+                    xr_j = spline.x_fn(th_j)
+                    yr_j = spline.y_fn(th_j)
+                    dx_j = spline.dx_fn(th_j)
+                    dy_j = spline.dy_fn(th_j)
+                    norm_j = ca.sqrt(dx_j**2 + dy_j**2 + 1e-12)
+                    e_c_j = (dy_j / norm_j) * (cx - xr_j) - (dx_j / norm_j) * (cy - yr_j)
+                    w_eff_l = spline.hw_left_fn(th_j) - pad_total
+                    w_eff_r = spline.hw_right_fn(th_j) - pad_total
+                    self.opti.subject_to(e_c_j <= w_eff_r + s_w)
+                    self.opti.subject_to(-e_c_j <= w_eff_l + s_w)
+                    pen_right = ca.fmax(0.0, e_c_j - (w_eff_r - d_margin)) / d_margin
+                    pen_left = ca.fmax(0.0, -e_c_j - (w_eff_l - d_margin)) / d_margin
+                    cushion += (cfg.w_wall / n_circles) * (pen_right**3 + pen_left**3)
             return cushion
 
         def apply_vcap_constraint(x_k, theta_k, k_step):
@@ -438,7 +414,7 @@ class KinematicMPCC:
             if k >= 1:
                 knot_idx = k - 1
                 s_w = self.S_wall[knot_idx]
-                cushion_k = sfc_terms_and_constraints(self.X[:, k], knot_idx)
+                cushion_k = sfc_terms_and_constraints(self.X[:, k], self.Theta[k], knot_idx)
                 cost += cushion_k + cfg.w_wall_lin * s_w + cfg.w_imp * s_w * (self.X[3, k] ** 2)
                 cost += apply_vcap_constraint(self.X[:, k], self.Theta[k], k)
 
@@ -449,7 +425,7 @@ class KinematicMPCC:
         # Terminal knot k = N
         e_c_N, e_l_N, e_psi_N = contouring_terms(self.X[:, self.N], self.Theta[self.N])
         s_w_N = self.S_wall[self.N - 1]
-        cushion_N = sfc_terms_and_constraints(self.X[:, self.N], self.N - 1)
+        cushion_N = sfc_terms_and_constraints(self.X[:, self.N], self.Theta[self.N], self.N - 1)
         v_N = self.X[3, self.N]
         ics_cost_N = apply_vcap_constraint(self.X[:, self.N], self.Theta[self.N], self.N)
 
@@ -539,6 +515,7 @@ class KinematicMPCC:
         sfc_b: np.ndarray,
         vcap_ctrl: np.ndarray,
         g_vis: np.ndarray,
+        s_start: float = 0.0,
     ) -> dict:
         self.opti.set_value(self.P_x0, x0)
         self.opti.set_value(self.P_theta0, theta_loc0)
@@ -550,6 +527,7 @@ class KinematicMPCC:
         self.opti.set_value(self.P_sfc_b, sfc_b)
         self.opti.set_value(self.P_vcap, vcap_ctrl)
         self.opti.set_value(self.P_g_vis, g_vis)
+        self.opti.set_value(self.P_s_start, s_start)
 
         if self._prev_X is not None and self._prev_V_theta is not None:
             X_guess = np.hstack([self._prev_X[:, 1:], self._prev_X[:, -1:]])

@@ -66,6 +66,7 @@ class SimConfig:
     bspline_smooth_omega: float = 0.45         # [-] under-relaxation factor for biharmonic update
 
     # Stage 7: Per-Knot Safe Flight Corridors (Oriented Rectangles, K_max = 4)
+    use_sfcs: bool = False                     # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
     sfc_k_max: int = 4                         # [-] fixed half-space count per knot (padded)
     sfc_max_lat: float = 12.0                  # [m] max lateral expansion per side from seed
     sfc_max_long_fwd: float = 8.0              # [m] max forward expansion from seed

@@ -266,8 +266,8 @@ def _run_loop(
     else:
         occ_grid.mark_footprint_free(buf.states[0, 0], buf.states[0, 1], buf.states[0, 2])
 
-    # Zero-rebuild Stage 7 MPCC (no spline dependency!)
-    mpc = KinematicMPCC(cfg)
+    # Zero-rebuild Stage 7 MPCC (spline only used when diagnostic toggle cfg.use_sfcs=False)
+    mpc = KinematicMPCC(cfg, spline=spline)
     mpc.set_warm_start(resume_state.get("mpc_warm_start"))
     plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
 
@@ -339,9 +339,17 @@ def _run_loop(
             theta_loc0 = local_sp["theta_loc0"]
             theta_frontier_loc = local_sp["theta_frontier_loc"]
 
-            if last_valid_X is not None and fail_count == 0 and last_valid_X.shape[1] >= cfg.horizon + 1:
+            if (
+                last_valid_X is not None
+                and last_valid_V_theta is not None
+                and fail_count == 0
+                and last_valid_X.shape[1] >= cfg.horizon + 1
+            ):
                 seed_xy = np.vstack([last_valid_X[:2, 2:].T, last_valid_X[:2, -1:].T])
-                seed_headings = np.append(last_valid_X[2, 2:], last_valid_X[2, -1])
+                vt_shifted = np.append(last_valid_V_theta[1:], last_valid_V_theta[-1])
+                s_seed = theta_loc0 + np.cumsum(vt_shifted * cfg.dt)
+                _, dpos_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_seed / cfg.bspline_ctrl_ds)
+                seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
             else:
                 v_seed = max(float(state[3]), 2.0)
                 s_seed = theta_loc0 + np.arange(1, cfg.horizon + 1) * v_seed * cfg.dt
@@ -349,9 +357,15 @@ def _run_loop(
                 seed_xy = pos_s.T
                 seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
 
-            sfc_Ax, sfc_Ay, sfc_b, sfc_corners = extract_oriented_rectangle_sfcs(
-                seed_xy, seed_headings, occ_grid, cfg
-            )
+            if cfg.use_sfcs:
+                sfc_Ax, sfc_Ay, sfc_b, sfc_corners = extract_oriented_rectangle_sfcs(
+                    seed_xy, seed_headings, occ_grid, cfg
+                )
+            else:
+                sfc_Ax = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
+                sfc_Ay = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
+                sfc_b = np.ones((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
+                sfc_corners = np.zeros((cfg.horizon, 4, 2), dtype=np.float64)
             vcap_ctrl, vcap_0 = compute_kamm_vcap(ctrl_pts, theta_loc0, theta_frontier_loc, cfg)
             g_vis = estimate_visibility_gradient(
                 state[0], state[1], state[2], theta, theta_frontier, spline, occ_grid, cfg
@@ -383,6 +397,7 @@ def _run_loop(
                     sfc_b,
                     vcap_ctrl,
                     g_vis,
+                    s_start=local_sp["s_start"],
                 )
 
             if sol["converged"]:
