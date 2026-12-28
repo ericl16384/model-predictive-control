@@ -1,6 +1,7 @@
 """
-Configuration parameters for Stage 6 Wide Circuit, Asymmetric Variable-Width Splines,
-Circular Obstacles, LiDAR Log-Odds Occupancy Grid & Unified MPCC simulation.
+Configuration parameters for Stage 7 Zero-Rebuild Algebraic B-Spline MPCC,
+Oriented-Rectangle SFCs, Multi-Knot Kamm-Aware v_cap(theta), Delayed-Shift
+Active Perception, and Conservative LiDAR Wedge Rasterization.
 """
 
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import numpy as np
 class SimConfig:
     # Track selection: "wide_circuit", "blind_loop", "dead_end", "rectangle", "figure8"
     track_type: str = "wide_circuit"
+    add_obstacles: bool = False                # Stage 7: expose interior circular obstacles toggle
 
     # Vehicle & physics parameters
     wheelbase: float = 2.5                     # [m]
@@ -46,19 +48,45 @@ class SimConfig:
     wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
 
-    # Stage 4: Anti-ICS & Failsafe parameters
+    # Stage 4/7: Anti-ICS, Safe Speed Envelope & Failsafe parameters
     vis_range: float = 100.0                   # [m] nominal sensor range reference
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
+    a_lat_safe_ratio: float = 0.7              # [-] conservative cornering friction fraction for v_cap
+    vcap_n_knots: int = 50                     # [-] 1D uniform cubic B-spline control points for v_cap
+    e_c_term_max: float = 2.5                  # [m] tightened terminal contouring bound
+    e_psi_term_max: float = np.deg2rad(25.0)   # [rad] tightened terminal heading alignment bound
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
 
-    # Stage 5/6: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
+    # Stage 7: Zero-Rebuild Local Uniform Cubic B-Spline & Min-Curvature Pass
+    bspline_n_ctrl: int = 50                   # [-] M control points in local NLP spline window
+    bspline_ctrl_ds: float = 3.0               # [m] nominal arc-length spacing per control point
+    bspline_n_back: int = 3                    # [-] control points anchored behind vehicle
+    bspline_smooth_iters: int = 18             # [-] Gauss-Seidel minimum-curvature relaxation sweeps
+    bspline_smooth_omega: float = 0.45         # [-] under-relaxation factor for biharmonic update
+
+    # Stage 7: Per-Knot Safe Flight Corridors (Oriented Rectangles, K_max = 4)
+    sfc_k_max: int = 4                         # [-] fixed half-space count per knot (padded)
+    sfc_max_lat: float = 12.0                  # [m] max lateral expansion per side from seed
+    sfc_max_long_fwd: float = 8.0              # [m] max forward expansion from seed
+    sfc_max_long_back: float = 5.0             # [m] max backward expansion from seed
+
+    # Stage 7: Active Blind-Corner Perception (Delayed Linearized Frontier Shift)
+    vis_probe_offset: float = 1.5              # [m] lateral offset for virtual LOS probes
+    vis_probe_max_ahead: float = 35.0          # [m] max spline lookahead beyond frontier for LOS probe
+    vis_shift_gamma: float = 0.5               # [-] hardcoded conservatism factor (locked in)
+    vis_shift_k_safe: int = 2                  # [-] strict unshifted knots k = 1..k_safe
+    vis_shift_max: float = 15.0                # [m] max clipped linearized frontier shift
+
+    # Stage 5/6/7: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
     lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
     lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
-    lidar_range: float = 100.0                 # [m] max LiDAR range (50 m for Lap 1 top speed)
+    lidar_range: float = 100.0                 # [m] max LiDAR range
     lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
     lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
     lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)
+    lidar_wedge_d_min: float = 0.75            # [m] min detectable obstacle width for wedge radius cap
+    lidar_wedge_pad_cells: float = 1.0         # [cells] radial pad subtracted from wedge endpoints
 
     # Stage 5: Raw (uninflated) log-odds occupancy grid parameters (static world, clamped)
     grid_res: float = 0.25                     # [m/cell]
@@ -71,11 +99,11 @@ class SimConfig:
     log_odds_occ_thresh: float = 0.40          # [log-odds] confirmed OCCUPIED if l >= thresh
 
     # MPCC cost weights
-    w_c: float = 0.01                          # contouring error weight; tiny tie-breaker (wall-driven line)
+    w_c: float = 0.01                          # contouring error weight; tiny tie-breaker (corridor-driven)
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
-    w_wall: float = 40.0                       # normalized speed-dependent cubic wall cushion weight
-    w_psi: float = 0.0                         # small heading alignment weight (can zero later)
+    w_wall: float = 40.0                       # normalized speed-dependent cubic SFC cushion weight
+    w_psi: float = 0.0                         # small heading alignment weight
     w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
     w_da: float = 0.3                          # longitudinal accel smoothness
@@ -83,9 +111,10 @@ class SimConfig:
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
-    # Stage 4: Exact-penalty safety slack multipliers (never hardcode linear slack weights)
+    # Stage 4/7: Exact-penalty safety slack multipliers (never hardcode linear slack weights)
     wall_slack_margin: float = 5.0             # [-] multiplier over max cumulative progress reward
     ics_slack_margin: float = 5.0              # [-] multiplier over max cumulative progress reward
+    term_align_slack_margin: float = 5.0       # [-] multiplier for softened terminal alignment bounds
     w_imp: float = 50.0                        # impact kinetic energy penalty (s_wall * v^2)
 
     @property
@@ -106,6 +135,15 @@ class SimConfig:
         return self.a_brake_safe_ratio * abs(self.max_brake)
 
     @property
+    def a_fric_safe(self) -> float:
+        return self.a_lat_safe_ratio * self.mu * self.g
+
+    @property
+    def bspline_active_length(self) -> float:
+        """Active arc-length span [m] of the local uniform cubic B-spline."""
+        return (self.bspline_n_ctrl - 3) * self.bspline_ctrl_ds
+
+    @property
     def frontier_scan_max(self) -> float:
         """Max arc-length to scan along the spline (beyond which Anti-ICS is non-binding at v_max)."""
         horizon_reach = self.horizon * self.dt * self.max_speed + self.front_reach
@@ -119,3 +157,7 @@ class SimConfig:
     @property
     def w_ics_lin(self) -> float:
         return self.ics_slack_margin * self.horizon * self.w_prog * self.max_speed
+
+    @property
+    def w_term_align_lin(self) -> float:
+        return self.term_align_slack_margin * self.horizon * self.w_prog * self.max_speed

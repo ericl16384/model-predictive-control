@@ -1,7 +1,12 @@
 """
-Stage 6 Unified Always-Feasible Cartesian MPCC Solver, Asymmetric Variable-Width
-Reference Spline (Periodic & Open), and Kinematic RK4 Integrator.
-Depends on `config.py`.
+Stage 7 Zero-Rebuild Unified Always-Feasible Cartesian MPCC Solver:
+- Algebraic uniform cubic B-spline evaluated directly from `opti.parameter(2, M)` (acados-ready).
+- Per-knot Safe Flight Corridor (SFC) linear half-spaces (`K_max = 4` padded) with 3-circle footprint
+  and per-face C2 normalized cubic cushion.
+- Multi-knot backward-integrated Kamm-aware safe speed envelope `v_cap(theta)` across k = 1..N
+  with delayed-shift physics-coupled active perception and softened terminal alignment bounds.
+- Preserves `ReferenceSpline` and RK4 kinematic integrator.
+Depends on `config.py` and `world.py`.
 """
 
 import time
@@ -9,6 +14,7 @@ import casadi as ca
 import numpy as np
 
 from config import SimConfig
+from world import eval_uniform_cubic_bspline_2d
 
 
 def build_rk4_integrator(wheelbase: float, dt: float) -> ca.Function:
@@ -35,10 +41,104 @@ def build_rk4_integrator(wheelbase: float, dt: float) -> ca.Function:
     return ca.Function("rk4_step", [x, u], [x_next])
 
 
+def _sx_bspline3_basis_and_deriv(s: ca.SX) -> tuple[ca.SX, ca.SX]:
+    """C2 uniform cubic B-spline basis N3(s) and derivative dN3/ds on s in [0, 4]."""
+    b0 = (s**3) / 6.0
+    db0 = 0.5 * (s**2)
+    b1 = (-3.0 * s**3 + 12.0 * s**2 - 12.0 * s + 4.0) / 6.0
+    db1 = (-9.0 * s**2 + 24.0 * s - 12.0) / 6.0
+    b2 = (3.0 * s**3 - 24.0 * s**2 + 60.0 * s - 44.0) / 6.0
+    db2 = (9.0 * s**2 - 48.0 * s + 60.0) / 6.0
+    u4 = 4.0 - s
+    b3 = (u4**3) / 6.0
+    db3 = -0.5 * (u4**2)
+
+    b = ca.if_else(
+        s < 0.0, 0.0,
+        ca.if_else(
+            s < 1.0, b0,
+            ca.if_else(
+                s < 2.0, b1,
+                ca.if_else(
+                    s < 3.0, b2,
+                    ca.if_else(s <= 4.0, b3, 0.0),
+                ),
+            ),
+        ),
+    )
+    db = ca.if_else(
+        s < 0.0, 0.0,
+        ca.if_else(
+            s < 1.0, db0,
+            ca.if_else(
+                s < 2.0, db1,
+                ca.if_else(
+                    s < 3.0, db2,
+                    ca.if_else(s <= 4.0, db3, 0.0),
+                ),
+            ),
+        ),
+    )
+    return b, db
+
+
+def build_bspline2d_fn(M: int) -> ca.Function:
+    """
+    Compact SX Function evaluating a 2D uniform cubic B-spline from `P_ctrl` (2, M) at scalar `u`
+    with C1 linear extrapolation outside [0, M - 3]. Returns (x, y, dx_du, dy_du).
+    """
+    P_ctrl = ca.SX.sym("P_ctrl", 2, M)
+    u = ca.SX.sym("u", 1)
+    u_max = float(M - 3)
+    u_c = ca.fmin(ca.fmax(u, 0.0), u_max)
+
+    B_list = []
+    dB_list = []
+    for i in range(M):
+        b_i, db_i = _sx_bspline3_basis_and_deriv(u_c - (i - 3.0))
+        B_list.append(b_i)
+        dB_list.append(db_i)
+
+    B = ca.vertcat(*B_list)
+    dB = ca.vertcat(*dB_list)
+    pos_in = ca.mtimes(P_ctrl, B)
+    dpos_in = ca.mtimes(P_ctrl, dB)
+
+    p0 = (P_ctrl[:, 0] + 4.0 * P_ctrl[:, 1] + P_ctrl[:, 2]) / 6.0
+    dp0 = 0.5 * (P_ctrl[:, 2] - P_ctrl[:, 0])
+    p1 = (P_ctrl[:, M - 3] + 4.0 * P_ctrl[:, M - 2] + P_ctrl[:, M - 1]) / 6.0
+    dp1 = 0.5 * (P_ctrl[:, M - 1] - P_ctrl[:, M - 3])
+
+    px = ca.if_else(u < 0.0, p0[0] + u * dp0[0], ca.if_else(u > u_max, p1[0] + (u - u_max) * dp1[0], pos_in[0]))
+    py = ca.if_else(u < 0.0, p0[1] + u * dp0[1], ca.if_else(u > u_max, p1[1] + (u - u_max) * dp1[1], pos_in[1]))
+    dpx = ca.if_else(u < 0.0, dp0[0], ca.if_else(u > u_max, dp1[0], dpos_in[0]))
+    dpy = ca.if_else(u < 0.0, dp0[1], ca.if_else(u > u_max, dp1[1], dpos_in[1]))
+
+    return ca.Function("bspline2d_eval", [P_ctrl, u], [px, py, dpx, dpy])
+
+
+def build_bspline1d_fn(M_v: int) -> ca.Function:
+    """
+    Compact SX Function evaluating a 1D uniform cubic B-spline from `P_vcap` (M_v,) at scalar `u`
+    clamped to [0, M_v - 3]. Returns scalar v_cap.
+    """
+    P_vcap = ca.SX.sym("P_vcap", M_v)
+    u = ca.SX.sym("u", 1)
+    u_c = ca.fmin(ca.fmax(u, 0.0), float(M_v - 3))
+
+    B_list = []
+    for i in range(M_v):
+        b_i, _ = _sx_bspline3_basis_and_deriv(u_c - (i - 3.0))
+        B_list.append(b_i)
+
+    vcap = ca.dot(P_vcap, ca.vertcat(*B_list))
+    return ca.Function("bspline1d_eval", [P_vcap, u], [vcap])
+
+
 class ReferenceSpline:
     """
-    Arc-length-parameterized C2 cubic B-spline for Cartesian MPCC with independent
-    left and right corridor half-width profiles (`hw_left(s)`, `hw_right(s)`).
+    Arc-length-parameterized C2 cubic B-spline for ground-truth track walls, global projection,
+    and Stage 7 local B-spline window generation (replaced by Stage 8 Dual D* Lite planner).
     Supports both periodic closed loops and non-periodic open/dead-end tracks.
     """
 
@@ -211,18 +311,29 @@ class ReferenceSpline:
 
 class KinematicMPCC:
     """
-    Stage 6 Unified Always-Feasible Cartesian MPCC with asymmetric variable-width walls:
+    Stage 7 Zero-Rebuild Unified Always-Feasible Cartesian MPCC:
     - Hard dynamics, initial state, actuator/state box bounds, and motor power curve.
-    - Soft 3-circle asymmetric corridor walls (exact L1 + kinetic-energy impact penalty).
-    - Soft delay-adjusted terminal Anti-ICS braking envelope (exact L1 penalty).
+    - Algebraic uniform cubic B-spline parameterized by `P_ctrl` (2, M) — zero solver rebuilds.
+    - Per-knot Safe Flight Corridors (`P_sfc_Ax`, `P_sfc_Ay`, `P_sfc_b`) applied to all 3 footprint
+      circles with exact-penalty slack `S_wall[k]` + impact energy + per-face C2 cubic cushion.
+    - Multi-knot safe speed envelope `v_cap(theta_k)` via `P_vcap` across k = 1..N with
+      delayed-shift physics-coupled active perception (`P_g_vis`, strict on k = 1..k_safe).
+    - Softened terminal alignment bounds (`e_c_N`, `e_psi_N`) with exact-penalty slacks.
     - Soft Kamm's friction circle.
     """
 
-    def __init__(self, cfg: SimConfig, spline: ReferenceSpline):
+    def __init__(self, cfg: SimConfig):
         self.cfg = cfg
-        self.spline = spline
         self.N = cfg.horizon
+        self.M = cfg.bspline_n_ctrl
+        self.K_max = cfg.sfc_k_max
+        self.M_v = cfg.vcap_n_knots
+        self.ds_ctrl = cfg.bspline_ctrl_ds
+        self.ds_vcap = cfg.bspline_active_length / float(self.M_v - 3)
+
         self.rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
+        self.bspline2d_fn = build_bspline2d_fn(self.M)
+        self.bspline1d_fn = build_bspline1d_fn(self.M_v)
 
         self.opti = ca.Opti()
         self.X = self.opti.variable(5, self.N + 1)
@@ -231,75 +342,85 @@ class KinematicMPCC:
         self.V_theta = self.opti.variable(self.N)
         self.S = self.opti.variable(self.N + 1)
         self.S_wall = self.opti.variable(self.N)
-        self.S_ics = self.opti.variable(1)
+        self.S_ics = self.opti.variable(self.N)
+        self.S_term_ec = self.opti.variable(1)
+        self.S_term_epsi = self.opti.variable(1)
 
+        # Runtime parameters (zero solver rebuilds across ticks/replanning)
         self.P_x0 = self.opti.parameter(5)
         self.P_theta0 = self.opti.parameter(1)
         self.P_a_prev = self.opti.parameter(1)
         self.P_v_theta_prev = self.opti.parameter(1)
-        self.P_theta_frontier = self.opti.parameter(1)
+        self.P_ctrl = self.opti.parameter(2, self.M)
+        self.P_sfc_Ax = self.opti.parameter(self.K_max, self.N)
+        self.P_sfc_Ay = self.opti.parameter(self.K_max, self.N)
+        self.P_sfc_b = self.opti.parameter(self.K_max, self.N)
+        self.P_vcap = self.opti.parameter(self.M_v)
+        self.P_g_vis = self.opti.parameter(2)
 
         a_fric_sq = (cfg.mu * cfg.g) ** 2
-        pad_total = cfg.circle_radius + cfg.wall_hard_pad
         n_circles = len(cfg.circle_offsets)
 
         def contouring_terms(x_k, theta_k):
-            xr = spline.x_fn(theta_k)
-            yr = spline.y_fn(theta_k)
-            dx = spline.dx_fn(theta_k)
-            dy = spline.dy_fn(theta_k)
+            xr, yr, dx, dy = self.bspline2d_fn(self.P_ctrl, theta_k / self.ds_ctrl)
             norm = ca.sqrt(dx**2 + dy**2 + 1e-12)
             cos_phi = dx / norm
             sin_phi = dy / norm
 
             ex = x_k[0] - xr
             ey = x_k[1] - yr
-            # Note: e_c > 0 is to the RIGHT of the spline; e_c < 0 is to the LEFT.
+            # e_c > 0 is to the RIGHT of the spline; e_c < 0 is to the LEFT.
             e_c = sin_phi * ex - cos_phi * ey
             e_l = -cos_phi * ex - sin_phi * ey
             e_psi = 1.0 - (ca.cos(x_k[2]) * cos_phi + ca.sin(x_k[2]) * sin_phi)
             return e_c, e_l, e_psi
 
-        def circle_wall_terms(x_k, theta_k):
+        def sfc_terms_and_constraints(x_k, knot_idx):
+            """Applies K_max half-space SFC constraints & C2 cubic cushion to all 3 circles at knot k >= 1."""
             cos_psi = ca.cos(x_k[2])
             sin_psi = ca.sin(x_k[2])
-            terms = []
+            d_margin = cfg.wall_margin_base + cfg.wall_margin_tau * x_k[3]
+            s_w = self.S_wall[knot_idx]
+
+            cushion = 0
             for d_j in cfg.circle_offsets:
                 cx = x_k[0] + d_j * cos_psi
                 cy = x_k[1] + d_j * sin_psi
-                th_j = theta_k + d_j
-                xr_j = spline.x_fn(th_j)
-                yr_j = spline.y_fn(th_j)
-                dx_j = spline.dx_fn(th_j)
-                dy_j = spline.dy_fn(th_j)
-                norm_j = ca.sqrt(dx_j**2 + dy_j**2 + 1e-12)
-                e_c_j = (dy_j / norm_j) * (cx - xr_j) - (dx_j / norm_j) * (cy - yr_j)
-                w_eff_l = spline.hw_left_fn(th_j) - pad_total
-                w_eff_r = spline.hw_right_fn(th_j) - pad_total
-                terms.append((e_c_j, w_eff_l, w_eff_r))
-            return terms
+                for face_i in range(self.K_max):
+                    ax_i = self.P_sfc_Ax[face_i, knot_idx]
+                    ay_i = self.P_sfc_Ay[face_i, knot_idx]
+                    b_i = self.P_sfc_b[face_i, knot_idx]
+                    lhs = ax_i * cx + ay_i * cy
+                    self.opti.subject_to(lhs <= b_i + s_w)
+                    d_clr = b_i - lhs
+                    pen = ca.fmax(0.0, d_margin - d_clr) / d_margin
+                    cushion += (cfg.w_wall / n_circles) * (pen**3)
+            return cushion
 
-        def wall_cushion(e_c, w_eff_l, w_eff_r, v):
-            d_margin = cfg.wall_margin_base + cfg.wall_margin_tau * v
-            pen_right = ca.fmax(0.0, e_c - (w_eff_r - d_margin)) / d_margin
-            pen_left = ca.fmax(0.0, -e_c - (w_eff_l - d_margin)) / d_margin
-            return cfg.w_wall * (pen_right**3 + pen_left**3)
+        def apply_vcap_constraint(x_k, theta_k, k_step):
+            """Multi-knot v_cap(theta_k) with Delayed-Shift active perception rule."""
+            knot_idx = k_step - 1
+            if k_step <= cfg.vis_shift_k_safe:
+                theta_eff = theta_k
+            else:
+                dp_x = x_k[0] - self.P_x0[0]
+                dp_y = x_k[1] - self.P_x0[1]
+                raw_shift = cfg.vis_shift_gamma * (self.P_g_vis[0] * dp_x + self.P_g_vis[1] * dp_y)
+                d_theta_vis = ca.fmin(ca.fmax(raw_shift, -cfg.vis_shift_max), cfg.vis_shift_max)
+                theta_eff = theta_k - d_theta_vis
+            vcap_k = self.bspline1d_fn(self.P_vcap, theta_eff / self.ds_vcap)
+            self.opti.subject_to(x_k[3] <= vcap_k + self.S_ics[knot_idx])
+            return cfg.w_ics_lin * self.S_ics[knot_idx]
 
         cost = 0
         for k in range(self.N):
             e_c_k, e_l_k, e_psi_k = contouring_terms(self.X[:, k], self.Theta[k])
-            circle_terms_k = circle_wall_terms(self.X[:, k], self.Theta[k])
 
             a_k = self.U[0, k]
             delta_dot_k = self.U[1, k]
             v_theta_k = self.V_theta[k]
             a_prev = self.P_a_prev if k == 0 else self.U[0, k - 1]
             vt_prev = self.P_v_theta_prev if k == 0 else self.V_theta[k - 1]
-
-            cushion_k = (
-                sum(wall_cushion(ec_j, wl_j, wr_j, self.X[3, k]) for ec_j, wl_j, wr_j in circle_terms_k)
-                / n_circles
-            )
 
             cost += (
                 cfg.w_c * (e_c_k**2)
@@ -312,36 +433,31 @@ class KinematicMPCC:
                 + cfg.w_dv_theta * ((v_theta_k - vt_prev) ** 2)
                 + cfg.w_slack_lin * self.S[k]
                 + cfg.w_slack_quad * (self.S[k] ** 2)
-                + cushion_k
             )
 
             if k >= 1:
-                s_w = self.S_wall[k - 1]
-                for ec_j, wl_j, wr_j in circle_terms_k:
-                    self.opti.subject_to(ec_j <= wr_j + s_w)
-                    self.opti.subject_to(-ec_j <= wl_j + s_w)
-                cost += cfg.w_wall_lin * s_w + cfg.w_imp * s_w * (self.X[3, k] ** 2)
+                knot_idx = k - 1
+                s_w = self.S_wall[knot_idx]
+                cushion_k = sfc_terms_and_constraints(self.X[:, k], knot_idx)
+                cost += cushion_k + cfg.w_wall_lin * s_w + cfg.w_imp * s_w * (self.X[3, k] ** 2)
+                cost += apply_vcap_constraint(self.X[:, k], self.Theta[k], k)
 
             a_lat_k = (self.X[3, k] ** 2) * ca.tan(self.X[4, k]) / cfg.wheelbase
             self.opti.subject_to(a_k**2 + a_lat_k**2 <= a_fric_sq + self.S[k])
             self.opti.subject_to(a_k * (self.X[3, k] + 0.1) <= cfg.power_to_mass)
 
+        # Terminal knot k = N
         e_c_N, e_l_N, e_psi_N = contouring_terms(self.X[:, self.N], self.Theta[self.N])
-        circle_terms_N = circle_wall_terms(self.X[:, self.N], self.Theta[self.N])
-        cushion_N = (
-            sum(wall_cushion(ec_j, wl_j, wr_j, self.X[3, self.N]) for ec_j, wl_j, wr_j in circle_terms_N)
-            / n_circles
-        )
         s_w_N = self.S_wall[self.N - 1]
-        for ec_j, wl_j, wr_j in circle_terms_N:
-            self.opti.subject_to(ec_j <= wr_j + s_w_N)
-            self.opti.subject_to(-ec_j <= wl_j + s_w_N)
-
+        cushion_N = sfc_terms_and_constraints(self.X[:, self.N], self.N - 1)
         v_N = self.X[3, self.N]
-        d_visible_N = self.P_theta_frontier - (self.Theta[self.N] + cfg.front_reach)
-        self.opti.subject_to(
-            v_N * cfg.t_delay + (v_N**2) / (2.0 * cfg.a_brake_safe) <= d_visible_N + self.S_ics
-        )
+        ics_cost_N = apply_vcap_constraint(self.X[:, self.N], self.Theta[self.N], self.N)
+
+        # Tightened terminal alignment bounds (softened with exact-penalty slacks)
+        e_psi_lim = 1.0 - float(np.cos(cfg.e_psi_term_max))
+        self.opti.subject_to(e_c_N <= cfg.e_c_term_max + self.S_term_ec)
+        self.opti.subject_to(-e_c_N <= cfg.e_c_term_max + self.S_term_ec)
+        self.opti.subject_to(e_psi_N <= e_psi_lim + self.S_term_epsi)
 
         cost += (
             2.0 * (
@@ -352,7 +468,8 @@ class KinematicMPCC:
             )
             + cfg.w_wall_lin * s_w_N
             + cfg.w_imp * s_w_N * (v_N**2)
-            + cfg.w_ics_lin * self.S_ics
+            + ics_cost_N
+            + cfg.w_term_align_lin * (self.S_term_ec + self.S_term_epsi)
             + cfg.w_slack_lin * self.S[self.N]
             + cfg.w_slack_quad * (self.S[self.N] ** 2)
         )
@@ -361,12 +478,14 @@ class KinematicMPCC:
 
         self.opti.minimize(cost)
 
+        # Hard dynamics & initial conditions
         self.opti.subject_to(self.X[:, 0] == self.P_x0)
         self.opti.subject_to(self.Theta[0] == self.P_theta0)
         for k in range(self.N):
             self.opti.subject_to(self.X[:, k + 1] == self.rk4(self.X[:, k], self.U[:, k]))
             self.opti.subject_to(self.Theta[k + 1] == self.Theta[k] + self.V_theta[k] * cfg.dt)
 
+        # Hard state/actuator bounds & non-negative slacks
         self.opti.subject_to(self.opti.bounded(cfg.min_speed, self.X[3, :], cfg.max_speed))
         self.opti.subject_to(self.opti.bounded(-cfg.max_steer, self.X[4, :], cfg.max_steer))
         self.opti.subject_to(self.opti.bounded(cfg.max_brake, self.U[0, :], cfg.max_accel))
@@ -375,6 +494,8 @@ class KinematicMPCC:
         self.opti.subject_to(self.S >= 0.0)
         self.opti.subject_to(self.S_wall >= 0.0)
         self.opti.subject_to(self.S_ics >= 0.0)
+        self.opti.subject_to(self.S_term_ec >= 0.0)
+        self.opti.subject_to(self.S_term_epsi >= 0.0)
 
         opts = {
             "ipopt.print_level": 0,
@@ -409,32 +530,34 @@ class KinematicMPCC:
     def solve(
         self,
         x0: np.ndarray,
-        theta0: float,
+        theta_loc0: float,
         a_prev: float,
         v_theta_prev: float,
-        theta_frontier: float,
+        ctrl_pts: np.ndarray,
+        sfc_Ax: np.ndarray,
+        sfc_Ay: np.ndarray,
+        sfc_b: np.ndarray,
+        vcap_ctrl: np.ndarray,
+        g_vis: np.ndarray,
     ) -> dict:
         self.opti.set_value(self.P_x0, x0)
-        self.opti.set_value(self.P_theta0, theta0)
+        self.opti.set_value(self.P_theta0, theta_loc0)
         self.opti.set_value(self.P_a_prev, a_prev)
         self.opti.set_value(self.P_v_theta_prev, v_theta_prev)
-        self.opti.set_value(self.P_theta_frontier, theta_frontier)
+        self.opti.set_value(self.P_ctrl, ctrl_pts)
+        self.opti.set_value(self.P_sfc_Ax, sfc_Ax)
+        self.opti.set_value(self.P_sfc_Ay, sfc_Ay)
+        self.opti.set_value(self.P_sfc_b, sfc_b)
+        self.opti.set_value(self.P_vcap, vcap_ctrl)
+        self.opti.set_value(self.P_g_vis, g_vis)
 
-        if self._prev_X is not None and self._prev_Theta is not None:
+        if self._prev_X is not None and self._prev_V_theta is not None:
             X_guess = np.hstack([self._prev_X[:, 1:], self._prev_X[:, -1:]])
+            X_guess[:, 0] = x0
             U_guess = np.hstack([self._prev_U[:, 1:], self._prev_U[:, -1:]])
             vt_guess = np.append(self._prev_V_theta[1:], self._prev_V_theta[-1])
-            theta_guess = np.append(
-                self._prev_Theta[1:], self._prev_Theta[-1] + self._prev_V_theta[-1] * self.cfg.dt
-            )
-            if self.spline.periodic:
-                if theta0 < theta_guess[0] - 0.5 * self.spline.length:
-                    theta_guess -= self.spline.length
-                elif theta0 > theta_guess[0] + 0.5 * self.spline.length:
-                    theta_guess += self.spline.length
-            else:
-                theta_guess = np.minimum(theta_guess, self.spline.length)
-            theta_guess[0] = theta0
+            # Reconstruct local theta guess cleanly in the new local B-spline frame
+            theta_guess = np.concatenate(([theta_loc0], theta_loc0 + np.cumsum(vt_guess * self.cfg.dt)))
 
             self.opti.set_initial(self.X, X_guess)
             self.opti.set_initial(self.U, U_guess)
@@ -442,16 +565,15 @@ class KinematicMPCC:
             self.opti.set_initial(self.V_theta, vt_guess)
         else:
             v_init = max(float(x0[3]), 2.0)
-            theta_guess = theta0 + np.arange(self.N + 1) * v_init * self.cfg.dt
-            if not self.spline.periodic:
-                theta_guess = np.minimum(theta_guess, self.spline.length)
+            theta_guess = theta_loc0 + np.arange(self.N + 1) * v_init * self.cfg.dt
+            pos_init, dpos_init, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, theta_guess / self.ds_ctrl)
             X_init = np.zeros((5, self.N + 1))
             phi_prev = float(x0[2])
-            for k, th in enumerate(theta_guess):
-                xr, yr, _, _, phi = self.spline.eval_point(th)
-                phi = phi_prev + np.arctan2(np.sin(phi - phi_prev), np.cos(phi - phi_prev))
+            for k in range(self.N + 1):
+                phi = float(np.arctan2(dpos_init[1, k], dpos_init[0, k]))
+                phi = phi_prev + float(np.arctan2(np.sin(phi - phi_prev), np.cos(phi - phi_prev)))
                 phi_prev = phi
-                X_init[:, k] = [xr, yr, phi, v_init, 0.0]
+                X_init[:, k] = [pos_init[0, k], pos_init[1, k], phi, v_init, 0.0]
             X_init[:, 0] = x0
 
             self.opti.set_initial(self.X, X_init)
@@ -461,7 +583,9 @@ class KinematicMPCC:
 
         self.opti.set_initial(self.S, np.zeros(self.N + 1))
         self.opti.set_initial(self.S_wall, np.zeros(self.N))
-        self.opti.set_initial(self.S_ics, 0.0)
+        self.opti.set_initial(self.S_ics, np.zeros(self.N))
+        self.opti.set_initial(self.S_term_ec, 0.0)
+        self.opti.set_initial(self.S_term_epsi, 0.0)
 
         t0 = time.perf_counter()
         try:
@@ -472,7 +596,8 @@ class KinematicMPCC:
             Theta_pred = np.array(sol.value(self.Theta)).flatten()
             V_theta_opt = np.array(sol.value(self.V_theta)).flatten()
             s_wall_val = np.array(sol.value(self.S_wall)).flatten()
-            s_ics_val = float(sol.value(self.S_ics))
+            s_ics_val = np.array(sol.value(self.S_ics)).flatten()
+            s_term_val = float(sol.value(self.S_term_ec)) + float(sol.value(self.S_term_epsi))
         except RuntimeError:
             solve_ms = (time.perf_counter() - t0) * 1000.0
             return {
@@ -484,6 +609,7 @@ class KinematicMPCC:
                 "V_theta_pred": None,
                 "s_wall_max": 0.0,
                 "s_ics": 0.0,
+                "s_term_align": 0.0,
                 "solve_ms": solve_ms,
             }
 
@@ -499,6 +625,7 @@ class KinematicMPCC:
             "U_pred": U_opt,
             "V_theta_pred": V_theta_opt,
             "s_wall_max": float(np.max(s_wall_val)),
-            "s_ics": s_ics_val,
+            "s_ics": float(np.max(s_ics_val)),
+            "s_term_align": s_term_val,
             "solve_ms": solve_ms,
         }

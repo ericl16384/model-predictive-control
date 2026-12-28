@@ -1,8 +1,9 @@
 """
-Stage 6 Visualization: Live-Streaming & Playback 2D Track + Log-Odds Occupancy Grid
-(Grayscale with Green Free / Red Blocked Tints) + Current LiDAR Intersections +
-3-Circle Footprint + Color-Coded MPCC Horizon, 4-Panel Telemetry (Velocity,
-Color-Coded Acceleration, Steering, Stacked Compute-Time Profiler), and optional Kamm's Circle.
+Stage 7 Visualization: Live-Streaming & Playback 2D Track + Conservative Wedge-Rasterized
+Log-Odds Occupancy Grid + Per-Knot Oriented-Rectangle SFCs + Local Min-Curvature B-Spline +
+Active Perception Visibility Gradient + Current LiDAR Hits + 3-Circle Footprint +
+Color-Coded MPCC Horizon, 4-Panel Telemetry (Velocity + v_cap(theta_0), Color-Coded Acceleration,
+Steering, Stacked Compute-Time Profiler incl. Plan/SFC), and optional Kamm's Circle.
 Depends on `config.py`, `world.py`, `sim.py`, and `save_load.py`.
 """
 
@@ -19,7 +20,7 @@ from matplotlib.gridspec import GridSpec
 from config import SimConfig
 from save_load import LiveSimBuffer
 from sim import get_car_circles, start_live_simulation
-from world import OccupancyGrid
+from world import OccupancyGrid, eval_uniform_cubic_bspline_2d
 
 FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "EBRAKE"}
 
@@ -145,13 +146,16 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
     a_fric = cfg.mu * cfg.g
     max_steer_deg = np.rad2deg(cfg.max_steer)
+    u_bspline_plot = np.linspace(0.0, float(cfg.bspline_n_ctrl - 3), 120)
 
     # Local occupancy grid replayed in sync with the active playback frame
     vis_grid = OccupancyGrid.from_track(cfg, track)
     vis_grid.mark_footprint_free(*init_pose)
 
-    fig = plt.figure(figsize=(14, 8.5), layout="constrained")
-    fig.canvas.manager.set_window_title(f"Stage 6: LiDAR Log-Odds Grid + MPCC ({cfg.track_type})")
+    fig = plt.figure(figsize=(14.5, 8.6), layout="constrained")
+    fig.canvas.manager.set_window_title(
+        f"Stage 7: Zero-Rebuild MPCC + SFCs + v_cap + Active Perception ({cfg.track_type})"
+    )
     gs = GridSpec(1, 2, width_ratios=[1.65, 1.0], figure=fig)
 
     if show_kamm_circle:
@@ -165,14 +169,13 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         ax_map = fig.add_subplot(gs_left[1])
         ax_gg = None
 
-    # Dedicated header axes above the map so HUD text never blocks the legend (and stays blit-safe)
     ax_hud.axis("off")
     hud_text = ax_hud.text(
         0.0, 0.5, "", transform=ax_hud.transAxes, va="center", ha="left",
-        family="monospace", fontsize=8.4,
+        family="monospace", fontsize=8.3,
     )
 
-    # Map axes: Occupancy Grid + Walls + Obstacles + Driven Trail + Spline + MPC Horizon + LiDAR + Car
+    # Map axes: Occupancy Grid + Walls + Obstacles + SFCs + Trail + Splines + Horizon + LiDAR + Car
     occ_img = ax_map.imshow(
         vis_grid.to_rgb(),
         origin="lower",
@@ -205,24 +208,39 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             ax_map.add_patch(op)
             obstacle_patches.append(op)
 
-    # Driven path: half previous thickness (lw=1.0) with dots of previous width diameter (ms=2.0)
+    # Stage 7: Per-knot oriented-rectangle Safe Flight Corridors (SFCs)
+    sfc_polys = PolyCollection(
+        [],
+        facecolors=(0.09, 0.75, 0.81, 0.06),
+        edgecolors=(0.05, 0.55, 0.65, 0.35),
+        linewidths=0.7,
+        zorder=3.2,
+        label="SFC corridors",
+    )
+    ax_map.add_collection(sfc_polys)
+
     (trail_line,) = ax_map.plot(
         [], [], "-o", color="#1f77b4", lw=1.0, ms=2.0, mew=0, zorder=4.0, label="Driven"
     )
-    # Faint dotted reference spline drawn above the driven path history
     (spline_rest_line,) = ax_map.plot(
-        center[:, 0], center[:, 1], ":", color="#7b2cbf", lw=1.2, alpha=0.45, zorder=4.5, label="Reference spline"
+        center[:, 0], center[:, 1], ":", color="#7b2cbf", lw=1.1, alpha=0.38, zorder=4.4, label="Track centerline"
+    )
+    (local_bspline_line,) = ax_map.plot(
+        [], [], "--", color="#00b4d8", lw=1.4, alpha=0.90, zorder=4.6, label="Local B-spline"
     )
     (proj_link,) = ax_map.plot(
         [], [], ":", color="magenta", lw=1.0, zorder=4.7, label="Spline projection"
     )
 
-    # Solved MPC horizon: black discretization dots under lw=1.0 color-coded segments
     (horizon_dots_line,) = ax_map.plot([], [], "o", color="black", ms=3.0, mew=0, zorder=4.8)
     (horizon_other_line,) = ax_map.plot([], [], "-", color="#ff7f0e", lw=1.0, zorder=5.0, label="MPC: other")
     (horizon_accel_line,) = ax_map.plot([], [], "-", color="#ffd700", lw=1.0, zorder=5.0, label="MPC: fric+accel")
     (horizon_brake_line,) = ax_map.plot([], [], "-", color="#d62728", lw=1.0, zorder=5.0, label="MPC: fric+brake")
 
+    # Active perception visibility gradient indicator (drawn from vehicle center when |g_vis| > 0)
+    (vis_grad_line,) = ax_map.plot(
+        [], [], "-", color="#32cd32", lw=2.4, zorder=7.2, label="Active vis grad"
+    )
     (lidar_hits_plot,) = ax_map.plot([], [], ".", color="#ff1a1a", ms=3.2, mew=0, zorder=7.5, label="LiDAR hits")
 
     car_patch = Polygon(car_polygon_points(*init_pose), closed=True, fc="#2ca02c", ec="black", lw=1.2, zorder=6.0)
@@ -247,17 +265,18 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_map.grid(True, alpha=0.25)
     ax_map.set_xlabel("x [m]")
     ax_map.set_ylabel("y [m]")
-    map_legend = ax_map.legend(loc="upper right", fontsize=7.5, ncol=2, framealpha=0.88)
+    map_legend = ax_map.legend(loc="upper right", fontsize=7.2, ncol=2, framealpha=0.88)
     map_legend.set_zorder(9)
 
-    # Right column: 4 stacked plots — (1) Velocity, (2) Acceleration, (3) Steering, (4) Compute
-    gs_right = gs[0, 1].subgridspec(4, 1, height_ratios=[1.0, 1.0, 0.9, 0.9])
+    # Right column: 4 stacked plots — (1) Velocity + v_cap, (2) Acceleration, (3) Steering, (4) Compute
+    gs_right = gs[0, 1].subgridspec(4, 1, height_ratios=[1.0, 1.0, 0.9, 0.95])
     t_end = max(cfg.dt, n_total * cfg.dt)
 
-    # 1. Velocity
+    # 1. Velocity + Stage 7 v_cap(theta_0)
     ax_v = fig.add_subplot(gs_right[0])
     (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=1.5, label="v")
-    (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=1.3, label="v_theta")
+    (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=1.2, label="v_theta")
+    (vcap_line,) = ax_v.plot([], [], color="#b22222", ls="-.", lw=1.3, label="v_cap(0)")
     ax_v.axhline(cfg.max_speed, color="red", ls=":", lw=1.0)
     cursor_v = ax_v.axvline(0, color="red", lw=1.0)
     ax_v.set_xlim(0.0, t_end)
@@ -265,7 +284,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_v.set_ylabel("Vel [m/s]")
     ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
-    ax_v.legend(loc="lower right", fontsize=7.5)
+    ax_v.legend(loc="lower right", fontsize=7.2, ncol=3)
 
     # 2. Acceleration (color-coded to match MPC horizon)
     ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
@@ -294,15 +313,16 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
-    # 4. Compute Time Stacked Bar Chart [ms] (snap=False & width=dt prevent sub-pixel gaps)
+    # 4. Compute Time Stacked Bar Chart [ms] (MPC, LiDAR, Grid, Plan/SFC, Other)
     ax_prof = fig.add_subplot(gs_right[3], sharex=ax_v)
     dt_ms = cfg.dt * 1000.0
     bar_width = cfg.dt
     bar_solve = PolyCollection([], facecolors="#1f77b4", edgecolors="none", snap=False, zorder=2.0, label="MPC")
     bar_lidar = PolyCollection([], facecolors="#ff7f0e", edgecolors="none", snap=False, zorder=2.1, label="LiDAR")
     bar_grid = PolyCollection([], facecolors="#2ca02c", edgecolors="none", snap=False, zorder=2.2, label="Grid")
+    bar_planner = PolyCollection([], facecolors="#9467bd", edgecolors="none", snap=False, zorder=2.25, label="Plan/SFC")
     bar_other = PolyCollection([], facecolors="#7f7f7f", edgecolors="none", snap=False, zorder=2.3, label="Other")
-    for poly in (bar_solve, bar_lidar, bar_grid, bar_other):
+    for poly in (bar_solve, bar_lidar, bar_grid, bar_planner, bar_other):
         ax_prof.add_collection(poly)
 
     dt_cap_line = ax_prof.axhline(dt_ms, color="red", ls=":", lw=1.2, zorder=4.0, label=f"dt ({dt_ms:.0f} ms)")
@@ -311,7 +331,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     ax_prof.set_ylabel("Compute [ms]")
     ax_prof.set_xlabel("Time [s]")
     ax_prof.grid(True, alpha=0.3)
-    prof_legend = ax_prof.legend(loc="upper right", fontsize=6.8, ncol=3, framealpha=0.88)
+    prof_legend = ax_prof.legend(loc="upper right", fontsize=6.6, ncol=3, framealpha=0.88)
     prof_legend.set_zorder(6.0)
 
     # Optional bottom-left: Live Kamm's Circle (G-G Diagram)
@@ -338,15 +358,15 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         ax_gg.set_ylabel("a_long [m/s²]")
         ax_gg.legend(loc="upper right", fontsize=8)
 
-    # Strict bottom-to-top draw order for blitting:
-    # on ax_prof, bars -> red dt cap -> time cursor -> legend on top
     map_artists = [occ_img, left_wall_line, right_wall_line]
     if cap_wall_line is not None:
         map_artists.append(cap_wall_line)
     map_artists.extend(obstacle_patches)
     map_artists.extend([
+        sfc_polys,
         trail_line,
         spline_rest_line,
+        local_bspline_line,
         proj_link,
         horizon_dots_line,
         horizon_other_line,
@@ -354,16 +374,17 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         horizon_brake_line,
         car_patch,
         *circle_patches,
+        vis_grad_line,
         lidar_hits_plot,
         map_legend,
     ])
     all_artists = [
         hud_text,
         *map_artists,
-        v_line, vt_line, cursor_v,
+        v_line, vt_line, vcap_line, cursor_v,
         power_line, a_other_line, a_accel_line, a_brake_line, cursor_a,
         steer_line, cursor_delta,
-        bar_solve, bar_lidar, bar_grid, bar_other, dt_cap_line, cursor_prof, prof_legend,
+        bar_solve, bar_lidar, bar_grid, bar_planner, bar_other, dt_cap_line, cursor_prof, prof_legend,
     ]
     if show_kamm_circle:
         all_artists.extend([gg_all_line, gg_trail, gg_dot])
@@ -430,6 +451,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             solve_ms = source.solve_times_ms
             lidar_ms = getattr(source, "lidar_times_ms", np.zeros_like(solve_ms))
             grid_ms = getattr(source, "grid_times_ms", np.zeros_like(solve_ms))
+            planner_ms = getattr(source, "planner_times_ms", np.zeros_like(solve_ms))
             other_ms = getattr(source, "other_times_ms", np.zeros_like(solve_ms))
             d_visible = source.d_visible
             min_clearance = source.min_clearance
@@ -439,6 +461,10 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             lidar_ranges = source.lidar_ranges
             lidar_hits = source.lidar_hits
             mapped_free_area = source.mapped_free_area
+            vcap_0_arr = getattr(source, "vcap_0", np.full_like(solve_ms, cfg.max_speed))
+            g_vis_arr = getattr(source, "g_vis", np.zeros((len(solve_ms), 2)))
+            bspline_ctrl_arr = getattr(source, "bspline_ctrl", None)
+            sfc_corners_arr = getattr(source, "sfc_corners", None)
         else:
             n_ready, done, err = n_total, True, None
             states = source["states"]
@@ -451,6 +477,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             solve_ms = source["solve_times_ms"]
             lidar_ms = source.get("lidar_times_ms", np.zeros_like(solve_ms))
             grid_ms = source.get("grid_times_ms", np.zeros_like(solve_ms))
+            planner_ms = source.get("planner_times_ms", np.zeros_like(solve_ms))
             other_ms = source.get("other_times_ms", np.zeros_like(solve_ms))
             d_visible = source["d_visible"]
             min_clearance = source["min_clearance"]
@@ -460,6 +487,10 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             lidar_ranges = source["lidar_ranges"]
             lidar_hits = source["lidar_hits"]
             mapped_free_area = source["mapped_free_area"]
+            vcap_0_arr = source.get("vcap_0", np.full_like(solve_ms, cfg.max_speed))
+            g_vis_arr = source.get("g_vis", np.zeros((len(solve_ms), 2)))
+            bspline_ctrl_arr = source.get("bspline_ctrl", None)
+            sfc_corners_arr = source.get("sfc_corners", None)
 
         if n_ready == 0:
             status_msg = f"ERROR: {err}" if err else f"Generating step 0/{n_total}..."
@@ -474,6 +505,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
             v_line.set_data(ts, vs)
             vt_line.set_data(ts, v_theta[:n_ready])
+            vcap_line.set_data(ts, vcap_0_arr[:n_ready])
 
             (ab_x, ab_y), (aa_x, aa_y), (ao_x, ao_y) = _split_accel_by_limit(ts, a_long_arr, a_lat_arr, cfg)
             a_brake_line.set_data(ab_x, ab_y)
@@ -483,19 +515,20 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
             steer_line.set_data(ts, np.rad2deg(states[:n_ready, 4]))
 
-            # Stacked compute-time bars (bottom -> top: MPC, LiDAR, Grid, Other)
+            # Stacked compute-time bars (bottom -> top: MPC, LiDAR, Grid, Plan/SFC, Other)
             y0 = np.zeros(n_ready, dtype=np.float64)
             y1 = solve_ms[:n_ready]
             y2 = y1 + lidar_ms[:n_ready]
             y3 = y2 + grid_ms[:n_ready]
-            y4 = y3 + other_ms[:n_ready]
+            y4 = y3 + planner_ms[:n_ready]
+            y5 = y4 + other_ms[:n_ready]
             bar_solve.set_verts(_stacked_bar_verts(ts, y0, y1, bar_width))
             bar_lidar.set_verts(_stacked_bar_verts(ts, y1, y2, bar_width))
             bar_grid.set_verts(_stacked_bar_verts(ts, y2, y3, bar_width))
-            bar_other.set_verts(_stacked_bar_verts(ts, y3, y4, bar_width))
+            bar_planner.set_verts(_stacked_bar_verts(ts, y3, y4, bar_width))
+            bar_other.set_verts(_stacked_bar_verts(ts, y4, y5, bar_width))
 
-            # Dynamically expand compute y-limit when a new peak is reached
-            peak_ms = float(np.max(y4)) if n_ready > 0 else 0.0
+            peak_ms = float(np.max(y5)) if n_ready > 0 else 0.0
             cur_ymax = ax_prof.get_ylim()[1]
             if peak_ms > 0.95 * cur_ymax:
                 ax_prof.set_ylim(0.0, max(dt_ms * 1.15, peak_ms * 1.15))
@@ -512,10 +545,33 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         xr, yr = ref_proj[frame]
         a_long_f = controls[frame, 0]
 
-        d_brake = v * cfg.t_delay + (v ** 2) / (2.0 * cfg.a_brake_safe)
-        d_stop_reach = cfg.front_reach + d_brake
+        # Stage 7 map overlays: SFC rectangles, local min-curvature B-spline, visibility gradient
+        if sfc_corners_arr is not None and sfc_corners_arr.shape[0] > frame:
+            # Show every 2nd knot's SFC to keep visual clutter low while displaying the full corridor
+            sfc_f = sfc_corners_arr[frame, ::2]
+            sfc_polys.set_verts(sfc_f)
+        else:
+            sfc_polys.set_verts([])
 
-        # Current-tick LiDAR ray intersection points only (not historical)
+        if bspline_ctrl_arr is not None and bspline_ctrl_arr.shape[0] > frame:
+            ctrl_f = bspline_ctrl_arr[frame].astype(np.float64)
+            if np.any(ctrl_f != 0.0):
+                pos_b, _, _ = eval_uniform_cubic_bspline_2d(ctrl_f, u_bspline_plot)
+                local_bspline_line.set_data(pos_b[0], pos_b[1])
+            else:
+                local_bspline_line.set_data([], [])
+        else:
+            local_bspline_line.set_data([], [])
+
+        gv = g_vis_arr[frame]
+        gv_norm = float(np.hypot(gv[0], gv[1]))
+        if gv_norm > 1e-3:
+            scale = min(6.0, 0.8 * gv_norm) / gv_norm
+            vis_grad_line.set_data([x, x + gv[0] * scale], [y, y + gv[1] * scale])
+        else:
+            vis_grad_line.set_data([], [])
+
+        # Current-tick LiDAR ray intersection points
         hit_mask = lidar_hits[frame]
         if np.any(hit_mask):
             ox, oy = lidar_origins[frame]
@@ -531,7 +587,6 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
         trail_line.set_data(states[: frame + 1, 0], states[: frame + 1, 1])
 
-        # MPC horizon: black discretization dots under color-coded segments
         X_pred_f = preds[frame]
         horizon_dots_line.set_data(X_pred_f[0, :], X_pred_f[1, :])
         (bx, by), (ax_seg, ay_seg), (ox_seg, oy_seg) = _split_horizon_by_limit(X_pred_f, cfg)
@@ -562,11 +617,14 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         gen_tag = "" if done else f" | LIVE {n_ready}/{n_total}"
         if play["paused"]:
             gen_tag += " [PAUSED]"
-        tot_ms_f = solve_ms[frame] + lidar_ms[frame] + grid_ms[frame] + other_ms[frame]
+        tot_ms_f = solve_ms[frame] + lidar_ms[frame] + grid_ms[frame] + planner_ms[frame] + other_ms[frame]
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v = {v:4.2f} m/s | {dist_str} | stop/frontier = {d_stop_reach:4.1f}/{d_visible[frame]:4.1f} m{gen_tag}\n"
+            f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{vcap_0_arr[frame]:4.1f} m/s | {dist_str} | "
+            f"front = {d_visible[frame]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}
+"
             f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | "
-            f"free = {mapped_free_area[frame]:5.0f} m² | mode = {fs_label} | tick = {tot_ms_f:4.1f} ms (mpc {solve_ms[frame]:4.1f})"
+            f"free = {mapped_free_area[frame]:5.0f} m² | mode = {fs_label} | "
+            f"tick = {tot_ms_f:4.1f} ms (mpc {solve_ms[frame]:4.1f}, sfc {planner_ms[frame]:3.1f})"
         )
 
         if not play["paused"]:
@@ -601,12 +659,13 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Stage 6 Live & Resumable LiDAR + MPCC Visualizer")
+    parser = argparse.ArgumentParser(description="Stage 7 Live & Resumable Zero-Rebuild MPCC Visualizer")
     parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
     parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
     parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
     parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
     parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, blind_loop, dead_end, rectangle, figure8")
+    parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit")
     parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
     parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
     parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel")
@@ -615,6 +674,8 @@ if __name__ == "__main__":
     cfg = SimConfig()
     if args.track is not None:
         cfg.track_type = args.track
+    if args.obstacles:
+        cfg.add_obstacles = True
 
     save_path = None if args.no_save else (args.save or args.load or "sim_save.npz")
     buf, worker = start_live_simulation(
@@ -646,5 +707,6 @@ if __name__ == "__main__":
             f"Mapped free: {res['mapped_free_area'][-1]:.1f} m^2 | "
             f"Min 3-circle clr: {np.min(res['min_clearance']):+.3f} m (col={n_col}) | "
             f"Peak |a|: {np.max(a_tot):.2f}/{res['cfg'].mu * res['cfg'].g:.2f} m/s^2 | "
-            f"Mean solve: {np.mean(res['solve_times_ms']):.2f} ms"
+            f"Mean solve: {np.mean(res['solve_times_ms']):.2f} ms | "
+            f"Mean plan/SFC: {np.mean(res['planner_times_ms']):.2f} ms"
         )

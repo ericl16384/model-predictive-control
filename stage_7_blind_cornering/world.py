@@ -1,12 +1,121 @@
 """
-Stage 6 World & Track Generators (with Asymmetric Variable-Width Profiles and Circular Obstacles),
-2D LiDAR Sensor, and Raw Log-Odds Occupancy Grid.
+Stage 7 World & Track Generators (with Asymmetric Variable-Width Profiles and Circular Obstacles),
+2D LiDAR Sensor, Raw Log-Odds Occupancy Grid with Conservative Geometric Wedge Rasterization,
+and Stage 7 Bridge Helpers (Local Uniform Cubic B-Spline + Frontier-Frozen Minimum-Curvature Pass,
+Oriented-Rectangle SFC Extractor, Kamm-Aware Multi-Knot v_cap Envelope, and Virtual-Probe
+Active Perception Visibility Gradient).
 Depends only on `config.py`.
 """
 
 import numpy as np
 
 from config import SimConfig
+
+
+# --- Pure-NumPy Uniform Cubic B-Spline Evaluators (Matching mpc.py Exactly) ---
+
+def _bspline3_basis_and_derivs(s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Uniform cubic B-spline basis N3(s) and its 1st & 2nd derivatives on s in [0, 4].
+    Vectorized over arbitrary array shapes.
+    """
+    b = np.zeros_like(s, dtype=np.float64)
+    db = np.zeros_like(s, dtype=np.float64)
+    ddb = np.zeros_like(s, dtype=np.float64)
+
+    m0 = (s >= 0.0) & (s < 1.0)
+    if np.any(m0):
+        t = s[m0]
+        b[m0] = (t * t * t) / 6.0
+        db[m0] = 0.5 * t * t
+        ddb[m0] = t
+
+    m1 = (s >= 1.0) & (s < 2.0)
+    if np.any(m1):
+        t = s[m1]
+        b[m1] = (-3.0 * t * t * t + 12.0 * t * t - 12.0 * t + 4.0) / 6.0
+        db[m1] = (-9.0 * t * t + 24.0 * t - 12.0) / 6.0
+        ddb[m1] = -3.0 * t + 4.0
+
+    m2 = (s >= 2.0) & (s < 3.0)
+    if np.any(m2):
+        t = s[m2]
+        b[m2] = (3.0 * t * t * t - 24.0 * t * t + 60.0 * t - 44.0) / 6.0
+        db[m2] = (9.0 * t * t - 48.0 * t + 60.0) / 6.0
+        ddb[m2] = 3.0 * t - 8.0
+
+    m3 = (s >= 3.0) & (s <= 4.0)
+    if np.any(m3):
+        u = 4.0 - s[m3]
+        b[m3] = (u * u * u) / 6.0
+        db[m3] = -0.5 * u * u
+        ddb[m3] = u
+
+    return b, db, ddb
+
+
+def eval_uniform_cubic_bspline_2d(
+    ctrl_pts: np.ndarray,
+    u: np.ndarray | float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Evaluates a 2D uniform cubic B-spline with control points `ctrl_pts` of shape (2, M)
+    at parameter `u` in [0, M - 3] (linearly extrapolated outside [0, M - 3] for C1 safety).
+    Returns (pos, dpos_du, ddpos_du2), each of shape (2, len(u)) or (2,) if scalar u.
+    """
+    scalar = np.ndim(u) == 0
+    u_arr = np.atleast_1d(np.asarray(u, dtype=np.float64))
+    M = ctrl_pts.shape[1]
+    u_max = float(M - 3)
+
+    u_c = np.clip(u_arr, 0.0, u_max)
+    idx = np.arange(M, dtype=np.float64)
+    # s[i, j] = u_c[j] - (i - 3)
+    s = u_c[None, :] - (idx[:, None] - 3.0)
+    B, dB, ddB = _bspline3_basis_and_derivs(s)
+
+    pos = ctrl_pts @ B
+    dpos = ctrl_pts @ dB
+    ddpos = ctrl_pts @ ddB
+
+    # Linear extrapolation outside [0, u_max]
+    below = u_arr < 0.0
+    if np.any(below):
+        p0 = (ctrl_pts[:, 0] + 4.0 * ctrl_pts[:, 1] + ctrl_pts[:, 2]) / 6.0
+        dp0 = 0.5 * (ctrl_pts[:, 2] - ctrl_pts[:, 0])
+        pos[:, below] = p0[:, None] + dp0[:, None] * u_arr[None, below]
+        dpos[:, below] = dp0[:, None]
+        ddpos[:, below] = 0.0
+
+    above = u_arr > u_max
+    if np.any(above):
+        p1 = (ctrl_pts[:, M - 3] + 4.0 * ctrl_pts[:, M - 2] + ctrl_pts[:, M - 1]) / 6.0
+        dp1 = 0.5 * (ctrl_pts[:, M - 1] - ctrl_pts[:, M - 3])
+        pos[:, above] = p1[:, None] + dp1[:, None] * (u_arr[None, above] - u_max)
+        dpos[:, above] = dp1[:, None]
+        ddpos[:, above] = 0.0
+
+    if scalar:
+        return pos[:, 0], dpos[:, 0], ddpos[:, 0]
+    return pos, dpos, ddpos
+
+
+def eval_uniform_cubic_bspline_1d(ctrl_vals: np.ndarray, u: np.ndarray | float) -> np.ndarray | float:
+    """
+    Evaluates a 1D uniform cubic B-spline with control values `ctrl_vals` of shape (M_v,)
+    at parameter `u` clamped to [0, M_v - 3].
+    """
+    scalar = np.ndim(u) == 0
+    u_arr = np.atleast_1d(np.asarray(u, dtype=np.float64))
+    M_v = len(ctrl_vals)
+    u_c = np.clip(u_arr, 0.0, float(M_v - 3))
+    idx = np.arange(M_v, dtype=np.float64)
+    s = u_c[None, :] - (idx[:, None] - 3.0)
+    B, _, _ = _bspline3_basis_and_derivs(s)
+    vals = ctrl_vals @ B
+    if scalar:
+        return float(vals[0])
+    return vals
 
 
 # --- Track Waypoint & Profile Generators ---
@@ -137,11 +246,11 @@ def generate_dead_end(cfg: SimConfig, n_points: int = 500) -> dict:
 
 def generate_wide_circuit(n_points: int = 1600, add_obstacles: bool = False) -> dict:
     """
-    Stage 6 wide circuit (~15 m nominal width = 3x blind_loop):
-    - Long ~130 m bottom straightaway with car starting 1/3 down (~43 m) to hit top speed (15 m/s).
+    Wide circuit (~15 m nominal width = 3x blind_loop):
+    - Long ~130 m bottom straightaway with car starting 1/3 down (~43 m).
     - 180-deg hairpin (R = 12 m centerline -> ~4.5 m inner wall, ~19.5 m outer wall).
     - Asymmetric variable-width back section with a narrow bottleneck (~4.8 m total width).
-    - Circular obstacles placed off-center in wide sections for LiDAR mapping & future Stage 8 planning.
+    - Optional circular obstacles placed off-center in wide sections for SFC obstacle avoidance testing.
     """
     r_turn = 14.0
     r_hairpin = 12.0
@@ -205,8 +314,6 @@ def generate_wide_circuit(n_points: int = 1600, add_obstacles: bool = False) -> 
     hw_right += 1.5 * bump_top
     hw_left -= 1.0 * bump_top
 
-    # Circular obstacles [cx, cy, radius] placed in wide sections (off-center so Stage 6
-    # centerline-bounded MPCC can still navigate cleanly, while ready for Stage 8 D* Lite)
     if add_obstacles:
         obstacles = np.array([
             [98.0, 4.2, 1.8],    # Bottom straightaway, left of centerline
@@ -215,7 +322,7 @@ def generate_wide_circuit(n_points: int = 1600, add_obstacles: bool = False) -> 
             [4.0, 38.0, 1.8],    # West straightaway, inner (left) side
         ], dtype=np.float64)
     else:
-        obstacles = np.array([], dtype=np.float64)
+        obstacles = np.zeros((0, 3), dtype=np.float64)
 
     return {
         "waypoints": arr,
@@ -230,7 +337,7 @@ def generate_wide_circuit(n_points: int = 1600, add_obstacles: bool = False) -> 
 
 def build_track(cfg: SimConfig) -> dict:
     if cfg.track_type == "wide_circuit":
-        return generate_wide_circuit()
+        return generate_wide_circuit(add_obstacles=cfg.add_obstacles)
     if cfg.track_type == "blind_loop":
         return generate_blind_loop(cfg)
     if cfg.track_type == "dead_end":
@@ -331,7 +438,6 @@ class LidarSensor:
             oc_x = origin[0] - self.obstacles[:, 0]  # (K,)
             oc_y = origin[1] - self.obstacles[:, 1]  # (K,)
             r_obs = self.obstacles[:, 2]             # (K,)
-            # b = d . (origin - c), c_term = |origin - c|^2 - r^2
             b = dx[:, None] * oc_x[None, :] + dy[:, None] * oc_y[None, :]
             c_term = (oc_x * oc_x + oc_y * oc_y - r_obs * r_obs)[None, :]
             disc = b * b - c_term
@@ -356,12 +462,12 @@ class LidarSensor:
         }
 
 
-# --- Raw Log-Odds Occupancy Grid ---
+# --- Raw Log-Odds Occupancy Grid (Stage 7: Conservative Geometric Wedge Rasterization) ---
 
 class OccupancyGrid:
     """
     Raw (uninflated) 2D log-odds occupancy grid under a static-world assumption with
-    clamped log-odds to prevent numerical overflow.
+    clamped log-odds and Stage 7 conservative geometric LiDAR wedge rasterization.
     Cell (iy, ix) covers [x_min + ix*res, x_min + (ix+1)*res) x [y_min + iy*res, y_min + (iy+1)*res).
     """
 
@@ -376,6 +482,12 @@ class OccupancyGrid:
 
         self._ray_step = 0.5 * self.res
         self._ray_dists = np.arange(0.0, cfg.lidar_range + 1e-9, self._ray_step, dtype=np.float64)
+
+        # Stage 7 wedge interior sampling: chord width <= d_min, so at 0.5*res spacing
+        # we only need n_sub = ceil(d_min / (0.5 * res)) interior chord fractions.
+        n_sub = max(2, int(np.ceil(cfg.lidar_wedge_d_min / (0.5 * self.res))))
+        self._wedge_lambdas = np.linspace(1.0 / n_sub, 1.0 - 1.0 / n_sub, n_sub - 1, dtype=np.float64)
+        self._wedge_dists = np.arange(0.0, cfg.lidar_range + 1e-9, 0.75 * self.res, dtype=np.float64)
 
     @classmethod
     def from_track(cls, cfg: SimConfig, track: dict) -> "OccupancyGrid":
@@ -428,7 +540,13 @@ class OccupancyGrid:
             sub[inside] = np.minimum(sub[inside], self.cfg.log_odds_free)
 
     def update(self, origin: np.ndarray, endpoints: np.ndarray, hits: np.ndarray) -> None:
-        """Updates log-odds from a single LiDAR scan (deduplicated per cell per scan)."""
+        """
+        Updates log-odds from a single LiDAR scan using:
+        1. Primary ray traversal up to `ranges - 0.75 * res` (deduplicated per cell).
+        2. Stage 7 conservative geometric wedge rasterization between adjacent sorted rays,
+           capped by r_wedge = min(r_i - pad, r_{i+1} - pad, d_min / d_alpha_i).
+        No morphological closing is ever performed.
+        """
         ox, oy = float(origin[0]), float(origin[1])
         vec = endpoints - origin[None, :]
         ranges = np.hypot(vec[:, 0], vec[:, 1])
@@ -436,14 +554,16 @@ class OccupancyGrid:
         if not np.any(valid_ray):
             return
 
-        ux = np.where(valid_ray, vec[:, 0] / np.where(valid_ray, ranges, 1.0), 0.0)
-        uy = np.where(valid_ray, vec[:, 1] / np.where(valid_ray, ranges, 1.0), 0.0)
+        safe_ranges = np.where(valid_ray, ranges, 1.0)
+        ux = np.where(valid_ray, vec[:, 0] / safe_ranges, 0.0)
+        uy = np.where(valid_ray, vec[:, 1] / safe_ranges, 0.0)
 
+        # 1. Primary ray free cells
         free_limit = np.where(hits, np.maximum(0.0, ranges - 0.75 * self.res), ranges)
         sample_mask = valid_ray[:, None] & (self._ray_dists[None, :] < free_limit[:, None])
 
+        free_parts = []
         ray_idx, dist_idx = np.nonzero(sample_mask)
-        free_flat = np.empty(0, dtype=np.int64)
         if ray_idx.size > 0:
             d_vals = self._ray_dists[dist_idx]
             fx = ox + d_vals * ux[ray_idx]
@@ -451,7 +571,49 @@ class OccupancyGrid:
             ix_f, iy_f = self.world_to_grid(fx, fy)
             in_b = (ix_f >= 0) & (ix_f < self.width) & (iy_f >= 0) & (iy_f < self.height)
             if np.any(in_b):
-                free_flat = np.unique(iy_f[in_b].astype(np.int64) * self.width + ix_f[in_b])
+                free_parts.append(iy_f[in_b].astype(np.int64) * self.width + ix_f[in_b])
+
+        # 2. Conservative geometric wedge interior cells between adjacent rays
+        if len(ranges) >= 2 and self.cfg.lidar_wedge_d_min > 0.0:
+            cross = ux[:-1] * uy[1:] - uy[:-1] * ux[1:]
+            dot = ux[:-1] * ux[1:] + uy[:-1] * uy[1:]
+            d_alpha = np.arctan2(cross, dot)
+            # Only adjacent rays in the forward-sorted fan (never across rear FOV gap)
+            max_da = np.deg2rad(max(4.0, 2.5 * self.cfg.lidar_fov_deg / max(self.cfg.lidar_n_rays, 1)))
+            valid_wedge = valid_ray[:-1] & valid_ray[1:] & (d_alpha > 1e-6) & (d_alpha <= max_da)
+
+            if np.any(valid_wedge):
+                pad = self.cfg.lidar_wedge_pad_cells * self.res
+                r_cap_ang = self.cfg.lidar_wedge_d_min / np.maximum(d_alpha, 1e-6)
+                r_wedge = np.minimum(np.minimum(ranges[:-1] - pad, ranges[1:] - pad), r_cap_ang)
+                r_wedge = np.where(valid_wedge, np.maximum(0.0, r_wedge), 0.0)
+
+                # Only fill interior chords where adjacent ray separation exceeds 0.5 * grid_res
+                min_fill_r = (0.5 * self.res) / np.maximum(d_alpha, 1e-6)
+                w_mask = (
+                    (self._wedge_dists[None, :] >= min_fill_r[:, None])
+                    & (self._wedge_dists[None, :] < r_wedge[:, None])
+                )
+                w_idx, wd_idx = np.nonzero(w_mask)
+                if w_idx.size > 0:
+                    dw = self._wedge_dists[wd_idx]  # (K,)
+                    ux0 = ux[w_idx]
+                    uy0 = uy[w_idx]
+                    ux1 = ux[w_idx + 1]
+                    uy1 = uy[w_idx + 1]
+                    lam = self._wedge_lambdas[:, None]  # (L, 1)
+                    # Points strictly on straight chord inside triangle (O, A_i, B_i)
+                    wx = ox + dw[None, :] * ((1.0 - lam) * ux0[None, :] + lam * ux1[None, :])
+                    wy = oy + dw[None, :] * ((1.0 - lam) * uy0[None, :] + lam * uy1[None, :])
+                    ix_w, iy_w = self.world_to_grid(wx.ravel(), wy.ravel())
+                    in_bw = (ix_w >= 0) & (ix_w < self.width) & (iy_w >= 0) & (iy_w < self.height)
+                    if np.any(in_bw):
+                        free_parts.append(iy_w[in_bw].astype(np.int64) * self.width + ix_w[in_bw])
+
+        if free_parts:
+            free_flat = np.unique(np.concatenate(free_parts))
+        else:
+            free_flat = np.empty(0, dtype=np.int64)
 
         occ_flat = np.empty(0, dtype=np.int64)
         if np.any(hits):
@@ -486,6 +648,22 @@ class OccupancyGrid:
             origin[1] + ranges * np.sin(angles),
         ])
         self.update(origin, endpoints, hits)
+
+    def is_free(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Vectorized check whether world coordinates (x, y) lie in confirmed FREE cells."""
+        ix, iy = self.world_to_grid(x, y)
+        in_b = (ix >= 0) & (ix < self.width) & (iy >= 0) & (iy < self.height)
+        ix_c = np.clip(ix, 0, self.width - 1)
+        iy_c = np.clip(iy, 0, self.height - 1)
+        return in_b & (self.log_odds[iy_c, ix_c] <= self.cfg.log_odds_free_thresh)
+
+    def is_occupied(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Vectorized check whether world coordinates (x, y) lie in confirmed OCCUPIED cells."""
+        ix, iy = self.world_to_grid(x, y)
+        in_b = (ix >= 0) & (ix < self.width) & (iy >= 0) & (iy < self.height)
+        ix_c = np.clip(ix, 0, self.width - 1)
+        iy_c = np.clip(iy, 0, self.height - 1)
+        return in_b & (self.log_odds[iy_c, ix_c] >= self.cfg.log_odds_occ_thresh)
 
     def mapped_areas(self) -> tuple[float, float]:
         """Returns (confirmed_free_area_m2, confirmed_occ_area_m2)."""
@@ -545,12 +723,7 @@ class OccupancyGrid:
 
         px = xc[:, None] + nx[:, None] * lat_offsets[None, :]
         py = yc[:, None] + ny[:, None] * lat_offsets[None, :]
-        ix, iy = self.world_to_grid(px, py)
-
-        in_b = (ix >= 0) & (ix < self.width) & (iy >= 0) & (iy < self.height)
-        ix_c = np.clip(ix, 0, self.width - 1)
-        iy_c = np.clip(iy, 0, self.height - 1)
-        cell_free = in_b & (self.log_odds[iy_c, ix_c] <= self.cfg.log_odds_free_thresh)
+        cell_free = self.is_free(px, py)
         band_free = np.all(cell_free, axis=1)
 
         if np.all(band_free):
@@ -603,3 +776,491 @@ class OccupancyGrid:
 
         rgb = np.stack([r, g, b], axis=-1)
         return np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
+
+
+# --- Stage 7 Bridge Helpers (Move/Extend into planner.py in Stage 8) ---
+
+def _sample_global_spline(spline, s_vals: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fast vectorized lookup of (x, y, tx, ty) along `spline` with linear endpoint extrapolation."""
+    s_vals = np.asarray(s_vals, dtype=np.float64)
+    if spline.periodic:
+        s_mod = np.mod(s_vals, spline.length)
+        s_lut = np.append(spline._s_lut, spline.length)
+        x_lut = np.append(spline._x_lut, spline._x_lut[0])
+        y_lut = np.append(spline._y_lut, spline._y_lut[0])
+        tx_lut = np.append(spline._tx_lut, spline._tx_lut[0])
+        ty_lut = np.append(spline._ty_lut, spline._ty_lut[0])
+        x = np.interp(s_mod, s_lut, x_lut)
+        y = np.interp(s_mod, s_lut, y_lut)
+        tx = np.interp(s_mod, s_lut, tx_lut)
+        ty = np.interp(s_mod, s_lut, ty_lut)
+        nrm = np.hypot(tx, ty) + 1e-12
+        return x, y, tx / nrm, ty / nrm
+
+    s_c = np.clip(s_vals, 0.0, spline.length)
+    x = np.interp(s_c, spline._s_lut, spline._x_lut)
+    y = np.interp(s_c, spline._s_lut, spline._y_lut)
+    tx = np.interp(s_c, spline._s_lut, spline._tx_lut)
+    ty = np.interp(s_c, spline._s_lut, spline._ty_lut)
+    nrm = np.hypot(tx, ty) + 1e-12
+    tx, ty = tx / nrm, ty / nrm
+
+    below = s_vals < 0.0
+    if np.any(below):
+        x[below] = spline._x_lut[0] + s_vals[below] * spline._tx_lut[0]
+        y[below] = spline._y_lut[0] + s_vals[below] * spline._ty_lut[0]
+        tx[below] = spline._tx_lut[0]
+        ty[below] = spline._ty_lut[0]
+
+    above = s_vals > spline.length
+    if np.any(above):
+        ds_ex = s_vals[above] - spline.length
+        x[above] = spline._x_lut[-1] + ds_ex * spline._tx_lut[-1]
+        y[above] = spline._y_lut[-1] + ds_ex * spline._ty_lut[-1]
+        tx[above] = spline._tx_lut[-1]
+        ty[above] = spline._ty_lut[-1]
+
+    return x, y, tx, ty
+
+
+def build_local_bspline(
+    x: float,
+    y: float,
+    theta: float,
+    theta_frontier: float,
+    spline,
+    occ_grid: OccupancyGrid,
+    cfg: SimConfig,
+) -> dict:
+    """
+    Constructs the local M-point uniform cubic B-spline control polygon and applies
+    a frontier-frozen minimum-curvature relaxation pass strictly inside confirmed FREE
+    space, followed by a dense-sample post-pass clearance check.
+    Returns dict with `ctrl_pts` (2, M), `s_start`, `theta_loc0`, `theta_frontier_loc`.
+    """
+    M = cfg.bspline_n_ctrl
+    ds = cfg.bspline_ctrl_ds
+    n_back = cfg.bspline_n_back
+
+    # u = (s_glob - s_start) / ds; control point i peaks at u = i - 1
+    s_start = theta - n_back * ds
+    s_ctrl = s_start + (np.arange(M, dtype=np.float64) - 1.0) * ds
+    bx, by, tx, ty = _sample_global_spline(spline, s_ctrl)
+    nx, ny = -ty, tx  # unit left normal
+
+    base_pts = np.vstack([bx, by])  # (2, M)
+    theta_frontier_loc = max(0.0, theta_frontier - s_start)
+
+    # Freeze anchor points behind/at car and all points whose support reaches theta_frontier
+    # Control point i affects u in [i-3, i+1], so freeze i if (i - 3) * ds >= theta_frontier_loc
+    # Wait: to guarantee curve at u >= u_frontier is 100% untouched, any point influencing u >= u_frontier
+    # satisfies i + 1 > u_frontier -> i >= floor(u_frontier) - 0 -> freeze i >= ceil(u_frontier) - 1.
+    # More conservatively: freeze i where (i - 1) * ds >= theta_frontier_loc - 2.0 * ds.
+    i_min_free = max(2, n_back + 1)
+    u_frontier = theta_frontier_loc / ds
+    i_max_free = min(M - 3, int(np.floor(u_frontier)) - 2)
+
+    alpha = np.zeros(M, dtype=np.float64)
+    ctrl_pts = base_pts.copy()
+
+    if i_max_free >= i_min_free and cfg.bspline_smooth_iters > 0:
+        # Compute confirmed FREE lateral intervals for movable control points
+        pad = cfg.circle_radius + cfg.wall_hard_pad + 0.15
+        step = 0.5 * occ_grid.res
+        max_lat = cfg.sfc_max_lat
+        d_probe = np.arange(0.0, max_lat + 1e-9, step, dtype=np.float64)
+
+        lat_min = np.zeros(M, dtype=np.float64)
+        lat_max = np.zeros(M, dtype=np.float64)
+        movable = np.zeros(M, dtype=bool)
+
+        for i in range(i_min_free, i_max_free + 1):
+            px_l = bx[i] + d_probe * nx[i]
+            py_l = by[i] + d_probe * ny[i]
+            free_l = occ_grid.is_free(px_l, py_l)
+            if not free_l[0]:
+                continue
+            d_l = float(d_probe[int(np.argmax(~free_l)) - 1]) if not np.all(free_l) else max_lat
+
+            px_r = bx[i] - d_probe * nx[i]
+            py_r = by[i] - d_probe * ny[i]
+            free_r = occ_grid.is_free(px_r, py_r)
+            d_r = float(d_probe[int(np.argmax(~free_r)) - 1]) if not np.all(free_r) else max_lat
+
+            hi = d_l - pad
+            lo = -(d_r - pad)
+            if hi > lo:
+                lat_min[i] = min(0.0, lo) if lo > 0.0 else lo
+                lat_max[i] = max(0.0, hi) if hi < 0.0 else hi
+                # Only allow shifting inside [lo, hi] if 0 is feasible or center inside [lo, hi]
+                lat_min[i] = lo
+                lat_max[i] = hi
+                movable[i] = True
+
+        # Gauss-Seidel minimum-curvature (biharmonic) relaxation projected onto [lat_min, lat_max]
+        omega = cfg.bspline_smooth_omega
+        for _ in range(cfg.bspline_smooth_iters):
+            for i in range(i_min_free, i_max_free + 1):
+                if not movable[i]:
+                    continue
+                target = (
+                    4.0 * (ctrl_pts[:, i - 1] + ctrl_pts[:, i + 1])
+                    - (ctrl_pts[:, i - 2] + ctrl_pts[:, i + 2])
+                ) / 6.0
+                # Project target onto normal ray from base point
+                a_targ = (target[0] - bx[i]) * nx[i] + (target[1] - by[i]) * ny[i]
+                a_new = (1.0 - omega) * alpha[i] + omega * a_targ
+                a_new = float(np.clip(a_new, lat_min[i], lat_max[i]))
+                alpha[i] = a_new
+                ctrl_pts[0, i] = bx[i] + a_new * nx[i]
+                ctrl_pts[1, i] = by[i] + a_new * ny[i]
+
+        # Post-pass dense-sample clearance check: pull back any control points whose curve grazes non-free
+        if np.any(movable):
+            u_lo = max(0.0, float(i_min_free - 3))
+            u_hi = min(float(M - 3), float(i_max_free + 1))
+            n_check = max(8, int(np.ceil((u_hi - u_lo) * 4.0)) + 1)
+            u_check = np.linspace(u_lo, u_hi, n_check)
+            check_pad = cfg.circle_radius + cfg.wall_hard_pad
+
+            for _ in range(5):
+                pos_c, dpos_c, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, u_check)
+                tn = np.hypot(dpos_c[0], dpos_c[1]) + 1e-12
+                cnx = -dpos_c[1] / tn
+                cny = dpos_c[0] / tn
+                ok_c = occ_grid.is_free(pos_c[0], pos_c[1])
+                ok_l = occ_grid.is_free(pos_c[0] + check_pad * cnx, pos_c[1] + check_pad * cny)
+                ok_r = occ_grid.is_free(pos_c[0] - check_pad * cnx, pos_c[1] - check_pad * cny)
+                bad = ~(ok_c & ok_l & ok_r)
+                if not np.any(bad):
+                    break
+                bad_u = u_check[bad]
+                pulled = False
+                for ub in bad_u:
+                    j = int(np.floor(ub))
+                    for ci in range(max(i_min_free, j), min(i_max_free, j + 3) + 1):
+                        if movable[ci] and abs(alpha[ci]) > 1e-4:
+                            alpha[ci] *= 0.5
+                            ctrl_pts[0, ci] = bx[ci] + alpha[ci] * nx[ci]
+                            ctrl_pts[1, ci] = by[ci] + alpha[ci] * ny[ci]
+                            pulled = True
+                if not pulled:
+                    break
+
+    # Project current vehicle position (x, y) onto local B-spline near u = n_back
+    u_search = np.linspace(max(0.0, n_back - 2.0), min(float(M - 3), n_back + 2.0), 81)
+    p_s, dp_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, u_search)
+    best = int(np.argmin((p_s[0] - x) ** 2 + (p_s[1] - y) ** 2))
+    dp_norm_sq = float(dp_s[0, best] ** 2 + dp_s[1, best] ** 2) + 1e-12
+    du = ((x - p_s[0, best]) * dp_s[0, best] + (y - p_s[1, best]) * dp_s[1, best]) / dp_norm_sq
+    u0 = float(np.clip(u_search[best] + du, 0.0, float(M - 3)))
+    theta_loc0 = u0 * ds
+
+    return {
+        "ctrl_pts": ctrl_pts,
+        "s_start": s_start,
+        "theta_loc0": theta_loc0,
+        "theta_frontier_loc": theta_frontier_loc,
+    }
+
+
+def extract_oriented_rectangle_sfcs(
+    seed_xy: np.ndarray,
+    seed_headings: np.ndarray,
+    occ_grid: OccupancyGrid,
+    cfg: SimConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Extracts per-knot path-aligned oriented-rectangle Safe Flight Corridors (K_max = 4)
+    around `seed_xy` (shape (N, 2)) with headings `seed_headings` (shape (N,)).
+    Returns:
+      - sfc_Ax:      (K_max, N) unit outward normal x-components
+      - sfc_Ay:      (K_max, N) unit outward normal y-components
+      - sfc_b:       (K_max, N) half-space offsets (already inset by circle_radius + wall_hard_pad)
+      - sfc_corners: (N, 4, 2) world vertices of the obstacle-free rectangles for visualization
+    """
+    N = seed_xy.shape[0]
+    K_max = cfg.sfc_k_max
+    sfc_Ax = np.zeros((K_max, N), dtype=np.float64)
+    sfc_Ay = np.zeros((K_max, N), dtype=np.float64)
+    sfc_b = np.full((K_max, N), 100.0, dtype=np.float64)  # inactive padded faces: 0*x + 0*y <= 100
+    sfc_corners = np.zeros((N, 4, 2), dtype=np.float64)
+
+    res = occ_grid.res
+    pad_total = cfg.circle_radius + cfg.wall_hard_pad
+    pad_with_cell = pad_total + 0.5 * res
+    w_core = pad_total + 0.15
+    max_lat = cfg.sfc_max_lat
+    max_fwd = cfg.sfc_max_long_fwd
+    max_back = cfg.sfc_max_long_back
+    search_r = max(max_lat, max_fwd, max_back) + 1.0
+
+    lo_grid = occ_grid.log_odds
+    free_thresh = cfg.log_odds_free_thresh
+    occ_thresh = cfg.log_odds_occ_thresh
+
+    for k in range(N):
+        sx, sy = float(seed_xy[k, 0]), float(seed_xy[k, 1])
+        psi = float(seed_headings[k])
+        tx, ty = np.cos(psi), np.sin(psi)
+        nx, ny = -ty, tx
+
+        # Check if seed itself is in confirmed FREE space; if in UNKNOWN space, fall back to OCCUPIED-only
+        seed_free = bool(occ_grid.is_free(np.array([sx]), np.array([sy]))[0])
+
+        ix0 = max(0, int(np.floor((sx - search_r - occ_grid.x_min) / res)))
+        ix1 = min(occ_grid.width - 1, int(np.floor((sx + search_r - occ_grid.x_min) / res)))
+        iy0 = max(0, int(np.floor((sy - search_r - occ_grid.y_min) / res)))
+        iy1 = min(occ_grid.height - 1, int(np.floor((sy + search_r - occ_grid.y_min) / res)))
+
+        sub = lo_grid[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        if seed_free:
+            blk_mask = sub > free_thresh
+            eff_max_lat = max_lat
+            eff_max_fwd = max_fwd
+            eff_max_back = max_back
+        else:
+            blk_mask = sub >= occ_thresh
+            eff_max_lat = min(max_lat, 5.0)
+            eff_max_fwd = min(max_fwd, 6.0)
+            eff_max_back = min(max_back, 4.0)
+
+        by_idx, bx_idx = np.nonzero(blk_mask)
+        if bx_idx.size > 0:
+            wx = occ_grid.x_min + (ix0 + bx_idx + 0.5) * res - sx
+            wy = occ_grid.y_min + (iy0 + by_idx + 0.5) * res - sy
+            u_blk = wx * tx + wy * ty
+            v_blk = wx * nx + wy * ny
+        else:
+            u_blk = np.empty(0, dtype=np.float64)
+            v_blk = np.empty(0, dtype=np.float64)
+
+        # Step 1: Core longitudinal span covering the 3-circle vehicle body [-0.5, +3.0]
+        u_lo_core = -0.5
+        u_hi_core = 3.0
+        if u_blk.size > 0:
+            in_core_lat = np.abs(v_blk) < w_core
+            if np.any(in_core_lat):
+                u_in = u_blk[in_core_lat]
+                pos_u = u_in[u_in > 0.0]
+                neg_u = u_in[u_in < 0.0]
+                if pos_u.size > 0:
+                    u_hi_core = min(u_hi_core, float(np.min(pos_u)))
+                if neg_u.size > 0:
+                    u_lo_core = max(u_lo_core, float(np.max(neg_u)))
+
+        # Step 2: Expand laterally over the core longitudinal span
+        v_hi = eff_max_lat
+        v_lo = -eff_max_lat
+        if u_blk.size > 0:
+            in_u = (u_blk >= u_lo_core) & (u_blk <= u_hi_core)
+            if np.any(in_u):
+                v_in = v_blk[in_u]
+                pos_v = v_in[v_in > 0.0]
+                neg_v = v_in[v_in < 0.0]
+                if pos_v.size > 0:
+                    v_hi = min(v_hi, float(np.min(pos_v)))
+                if neg_v.size > 0:
+                    v_lo = max(v_lo, float(np.max(neg_v)))
+
+        # Step 3: Expand longitudinally over the full lateral span (v_lo, v_hi)
+        u_hi = eff_max_fwd
+        u_lo = -eff_max_back
+        if u_blk.size > 0:
+            in_v = (v_blk > v_lo + 1e-6) & (v_blk < v_hi - 1e-6)
+            if np.any(in_v):
+                u_in = u_blk[in_v]
+                pos_u = u_in[u_in > 0.0]
+                neg_u = u_in[u_in < 0.0]
+                if pos_u.size > 0:
+                    u_hi = min(u_hi, float(np.min(pos_u)))
+                if neg_u.size > 0:
+                    u_lo = max(u_lo, float(np.max(neg_u)))
+
+        # Record unshrunk obstacle-free rectangle corners for visualization
+        corners_local = np.array([
+            [u_lo, v_lo],
+            [u_hi, v_lo],
+            [u_hi, v_hi],
+            [u_lo, v_hi],
+        ], dtype=np.float64)
+        sfc_corners[k, :, 0] = sx + corners_local[:, 0] * tx + corners_local[:, 1] * nx
+        sfc_corners[k, :, 1] = sy + corners_local[:, 0] * ty + corners_local[:, 1] * ny
+
+        # Inset all 4 faces by 3-circle radius + wall_hard_pad + half-cell
+        u_hi_in = u_hi - pad_with_cell
+        u_lo_in = u_lo + pad_with_cell
+        if u_hi_in < u_lo_in:
+            mid_u = 0.5 * (u_hi_in + u_lo_in)
+            u_hi_in = u_lo_in = mid_u
+
+        v_hi_in = v_hi - pad_with_cell
+        v_lo_in = v_lo + pad_with_cell
+        if v_hi_in < v_lo_in:
+            mid_v = 0.5 * (v_hi_in + v_lo_in)
+            v_hi_in = v_lo_in = mid_v
+
+        # Convert to 4 world-frame linear half-spaces: a_i^T p <= b_i
+        # 0: +t (front), 1: -t (back), 2: +n (left), 3: -n (right)
+        sfc_Ax[0, k], sfc_Ay[0, k], sfc_b[0, k] = tx, ty, sx * tx + sy * ty + u_hi_in
+        sfc_Ax[1, k], sfc_Ay[1, k], sfc_b[1, k] = -tx, -ty, -(sx * tx + sy * ty) - u_lo_in
+        sfc_Ax[2, k], sfc_Ay[2, k], sfc_b[2, k] = nx, ny, sx * nx + sy * ny + v_hi_in
+        sfc_Ax[3, k], sfc_Ay[3, k], sfc_b[3, k] = -nx, -ny, -(sx * nx + sy * ny) - v_lo_in
+
+    return sfc_Ax, sfc_Ay, sfc_b, sfc_corners
+
+
+def compute_kamm_vcap(
+    ctrl_pts: np.ndarray,
+    theta_loc0: float,
+    theta_frontier_loc: float,
+    cfg: SimConfig,
+) -> tuple[np.ndarray, float]:
+    """
+    Computes the 1D Kamm-aware backward-integrated safe speed envelope v_cap(theta)
+    over the local B-spline window [0, L_loc] and returns:
+      - vcap_ctrl: (vcap_n_knots,) control points of the 1D uniform cubic B-spline
+      - vcap_0:    float safe speed cap evaluated at `theta_loc0`
+    """
+    L_loc = cfg.bspline_active_length
+    ds_ctrl = cfg.bspline_ctrl_ds
+    M_v = cfg.vcap_n_knots
+    ds_vcap = L_loc / float(M_v - 3)
+
+    # Dense 1D grid over [0, L_loc]
+    ds_grid = 0.5
+    n_grid = int(np.ceil(L_loc / ds_grid)) + 1
+    s_grid = np.linspace(0.0, L_loc, n_grid)
+    u_grid = s_grid / ds_ctrl
+
+    _, dpos, ddpos = eval_uniform_cubic_bspline_2d(ctrl_pts, u_grid)
+    # Derivatives w.r.t. u -> scale by ds_ctrl cancels in kappa!
+    dx, dy = dpos[0], dpos[1]
+    ddx, ddy = ddpos[0], ddpos[1]
+    speed_u = np.hypot(dx, dy)
+    kappa = np.abs(dx * ddy - dy * ddx) / (speed_u ** 3 + 1e-12)
+
+    a_fric_safe = cfg.a_fric_safe
+    a_brake_safe = cfg.a_brake_safe
+
+    # 1. Lateral grip speed cap
+    v_env = np.minimum(cfg.max_speed, np.sqrt(a_fric_safe / (kappa + 1e-9)))
+
+    # 2. Anchor at frontier (shifted by ds_vcap so Schoenberg B-spline is strictly 0 at frontier - front_reach)
+    s_stop = theta_frontier_loc - cfg.front_reach - ds_vcap
+    if s_stop <= L_loc:
+        v_env[s_grid >= max(0.0, s_stop)] = 0.0
+    else:
+        # Frontier is beyond L_loc: cap endpoint by stopping speed from s_stop
+        v_end = float(np.sqrt(max(0.0, 2.0 * a_brake_safe * (s_stop - L_loc))))
+        v_env[-1] = min(v_env[-1], v_end)
+
+    # 3. Backward-integrate Kamm-limited braking
+    a_fric_sq = a_fric_safe * a_fric_safe
+    for i in range(n_grid - 2, -1, -1):
+        ds_i = s_grid[i + 1] - s_grid[i]
+        v_next = v_env[i + 1]
+        a_lat = v_next * v_next * kappa[i]
+        a_br_avail = min(a_brake_safe, float(np.sqrt(max(0.0, a_fric_sq - a_lat * a_lat))))
+        v_prev_max = float(np.sqrt(v_next * v_next + 2.0 * a_br_avail * ds_i))
+        if v_prev_max < v_env[i]:
+            v_env[i] = v_prev_max
+
+    # 4. Derate / shift by failsafe latency t_delay = N_failsafe * dt
+    t_delay = cfg.t_delay
+    if t_delay > 1e-9:
+        v_del = v_env.copy()
+        for _ in range(3):
+            s_look = np.clip(s_grid + v_del * t_delay, 0.0, L_loc)
+            v_look = np.interp(s_look, s_grid, v_env)
+            v_del = np.minimum(v_del, v_look)
+        v_env = v_del
+
+    # 5. Sample Schoenberg control points (control point j peaks at u_v = j - 1)
+    s_ctrl_v = np.clip((np.arange(M_v, dtype=np.float64) - 1.0) * ds_vcap, 0.0, L_loc)
+    vcap_ctrl = np.interp(s_ctrl_v, s_grid, v_env)
+    vcap_ctrl = np.clip(vcap_ctrl, 0.0, cfg.max_speed)
+
+    u_v0 = theta_loc0 / ds_vcap
+    vcap_0 = float(eval_uniform_cubic_bspline_1d(vcap_ctrl, u_v0))
+    return vcap_ctrl, vcap_0
+
+
+def estimate_visibility_gradient(
+    x: float,
+    y: float,
+    psi: float,
+    theta: float,
+    theta_frontier: float,
+    spline,
+    occ_grid: OccupancyGrid,
+    cfg: SimConfig,
+) -> np.ndarray:
+    """
+    Zero-cheating virtual line-of-sight probe against already-mapped OCCUPIED cells
+    in `occ_grid` to estimate g_vis = grad_{x,y}(theta_frontier) along the lateral normal.
+    Automatically returns [0, 0] when theta_frontier is beyond horizon/stopping reach (Lap 2+).
+    """
+    d_front = theta_frontier - theta
+    if d_front >= cfg.frontier_scan_max - 2.0 or cfg.vis_shift_gamma <= 0.0:
+        return np.zeros(2, dtype=np.float64)
+
+    _, _, cos_phi, sin_phi, _ = spline.eval_point(theta)
+    nx, ny = -sin_phi, cos_phi  # unit left normal
+
+    # Sensor origin at current pose
+    ox = x + cfg.lidar_mount_offset * np.cos(psi)
+    oy = y + cfg.lidar_mount_offset * np.sin(psi)
+
+    # Clamp lateral probe offsets inside confirmed FREE space
+    step = occ_grid.res
+    d_nom = cfg.vis_probe_offset
+    d_plus = 0.0
+    for d in np.arange(step, d_nom + 1e-9, step):
+        if occ_grid.is_free(np.array([ox + d * nx]), np.array([oy + d * ny]))[0]:
+            d_plus = float(d)
+        else:
+            break
+
+    d_minus = 0.0
+    for d in np.arange(step, d_nom + 1e-9, step):
+        if occ_grid.is_free(np.array([ox - d * nx]), np.array([oy - d * ny]))[0]:
+            d_minus = float(d)
+        else:
+            break
+
+    if d_plus + d_minus < 0.2:
+        return np.zeros(2, dtype=np.float64)
+
+    # Candidate spline targets starting at theta_frontier forward
+    max_ahead = cfg.vis_probe_max_ahead
+    if not spline.periodic:
+        max_ahead = min(max_ahead, max(0.0, spline.length - theta_frontier))
+    if max_ahead < 1.0:
+        return np.zeros(2, dtype=np.float64)
+
+    s_cand = theta_frontier + np.arange(1.0, max_ahead + 1e-9, 1.0)
+    qx, qy, _, _ = _sample_global_spline(spline, s_cand)
+
+    def probe_visible_s(px0: float, py0: float) -> float:
+        best_s = theta_frontier
+        for idx in range(len(s_cand)):
+            dx = qx[idx] - px0
+            dy = qy[idx] - py0
+            dist = float(np.hypot(dx, dy))
+            if dist > cfg.lidar_range:
+                break
+            n_steps = max(2, int(np.ceil(dist / occ_grid.res)))
+            t_lin = np.linspace(0.0, 1.0, n_steps)
+            rx = px0 + t_lin * dx
+            ry = py0 + t_lin * dy
+            if np.any(occ_grid.is_occupied(rx, ry)):
+                break
+            best_s = float(s_cand[idx])
+        return best_s
+
+    s_vis_plus = probe_visible_s(ox + d_plus * nx, oy + d_plus * ny)
+    s_vis_minus = probe_visible_s(ox - d_minus * nx, oy - d_minus * ny)
+
+    g_n = float(np.clip((s_vis_plus - s_vis_minus) / (d_plus + d_minus), -15.0, 15.0))
+    return np.array([g_n * nx, g_n * ny], dtype=np.float64)

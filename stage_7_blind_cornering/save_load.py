@@ -1,5 +1,7 @@
 """
-Incremental atomic checkpointing, loading, and thread-safe live simulation buffer.
+Stage 7 Incremental atomic checkpointing, loading, and thread-safe live simulation buffer.
+Includes Stage 7 telemetry: planner/SFC compute timings, v_cap(theta_0), active perception
+visibility gradient g_vis, local B-spline control points, and per-knot SFC rectangle corners.
 Depends only on `config.py`.
 """
 
@@ -54,7 +56,7 @@ def save_checkpoint(
     n_completed: int,
     resume_state: dict,
 ) -> None:
-    """Atomically saves simulation logs (including per-step LiDAR scans & compute timings) to `.npz`."""
+    """Atomically saves simulation logs (including Stage 7 SFCs, v_cap, g_vis & timings) to `.npz`."""
     path = Path(filepath)
     if path.suffix != ".npz":
         path = path.with_suffix(".npz")
@@ -85,6 +87,7 @@ def save_checkpoint(
         "solve_times_ms": logs["solve_times_ms"][:n_completed],
         "lidar_times_ms": logs["lidar_times_ms"][:n_completed],
         "grid_times_ms": logs["grid_times_ms"][:n_completed],
+        "planner_times_ms": logs["planner_times_ms"][:n_completed],
         "other_times_ms": logs["other_times_ms"][:n_completed],
         "theta_frontier": logs["theta_frontier"][:n_completed],
         "frontier_xy": logs["frontier_xy"][:n_completed],
@@ -93,6 +96,7 @@ def save_checkpoint(
         "collisions": logs["collisions"][:n_completed],
         "s_wall_max": logs["s_wall_max"][:n_completed],
         "s_ics": logs["s_ics"][:n_completed],
+        "s_term_align": logs["s_term_align"][:n_completed],
         "failsafe_mode": logs["failsafe_mode"][:n_completed],
         "converged": logs["converged"][:n_completed],
         # Stage 5+: per-step LiDAR scans & mapped area telemetry
@@ -102,6 +106,11 @@ def save_checkpoint(
         "lidar_hits": logs["lidar_hits"][:n_completed],
         "mapped_free_area": logs["mapped_free_area"][:n_completed],
         "mapped_occ_area": logs["mapped_occ_area"][:n_completed],
+        # Stage 7: safe speed cap, visibility gradient, local B-spline & SFCs
+        "vcap_0": logs["vcap_0"][:n_completed],
+        "g_vis": logs["g_vis"][:n_completed],
+        "bspline_ctrl": logs["bspline_ctrl"][:n_completed],
+        "sfc_corners": logs["sfc_corners"][:n_completed],
         # Exact runner, occupancy grid & warm-start resume state
         "rs_a_prev": np.array(resume_state["a_prev"], dtype=np.float64),
         "rs_v_theta_prev": np.array(resume_state["v_theta_prev"], dtype=np.float64),
@@ -155,6 +164,7 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "solve_times_ms": np.array(d["solve_times_ms"]),
             "lidar_times_ms": np.array(d["lidar_times_ms"]) if "lidar_times_ms" in d else np.zeros(n_completed),
             "grid_times_ms": np.array(d["grid_times_ms"]) if "grid_times_ms" in d else np.zeros(n_completed),
+            "planner_times_ms": np.array(d["planner_times_ms"]) if "planner_times_ms" in d else np.zeros(n_completed),
             "other_times_ms": np.array(d["other_times_ms"]) if "other_times_ms" in d else np.zeros(n_completed),
             "theta_frontier": np.array(d["theta_frontier"]),
             "frontier_xy": np.array(d["frontier_xy"]),
@@ -163,6 +173,7 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "collisions": np.array(d["collisions"]),
             "s_wall_max": np.array(d["s_wall_max"]),
             "s_ics": np.array(d["s_ics"]),
+            "s_term_align": np.array(d["s_term_align"]) if "s_term_align" in d else np.zeros(n_completed),
             "failsafe_mode": np.array(d["failsafe_mode"]),
             "converged": np.array(d["converged"]),
             "lidar_origins": np.array(d["lidar_origins"]),
@@ -171,6 +182,18 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "lidar_hits": np.array(d["lidar_hits"]),
             "mapped_free_area": np.array(d["mapped_free_area"]),
             "mapped_occ_area": np.array(d["mapped_occ_area"]),
+            "vcap_0": np.array(d["vcap_0"]) if "vcap_0" in d else np.full(n_completed, cfg.max_speed),
+            "g_vis": np.array(d["g_vis"]) if "g_vis" in d else np.zeros((n_completed, 2)),
+            "bspline_ctrl": (
+                np.array(d["bspline_ctrl"])
+                if "bspline_ctrl" in d
+                else np.zeros((n_completed, 2, cfg.bspline_n_ctrl), dtype=np.float32)
+            ),
+            "sfc_corners": (
+                np.array(d["sfc_corners"])
+                if "sfc_corners" in d
+                else np.zeros((n_completed, cfg.horizon, 4, 2), dtype=np.float32)
+            ),
         }
         resume_state = {
             "a_prev": float(d["rs_a_prev"].item()),
@@ -206,12 +229,13 @@ class LiveSimBuffer:
     _STEP_FIELDS = (
         "controls", "v_theta", "theta", "progress", "ref_proj", "e_c", "e_l",
         "predictions", "a_lat",
-        "solve_times_ms", "lidar_times_ms", "grid_times_ms", "other_times_ms",
+        "solve_times_ms", "lidar_times_ms", "grid_times_ms", "planner_times_ms", "other_times_ms",
         "theta_frontier", "frontier_xy",
-        "d_visible", "min_clearance", "collisions", "s_wall_max", "s_ics",
+        "d_visible", "min_clearance", "collisions", "s_wall_max", "s_ics", "s_term_align",
         "failsafe_mode", "converged",
         "lidar_origins", "lidar_angles", "lidar_ranges", "lidar_hits",
         "mapped_free_area", "mapped_occ_area",
+        "vcap_0", "g_vis", "bspline_ctrl", "sfc_corners",
     )
 
     def __init__(
@@ -244,6 +268,7 @@ class LiveSimBuffer:
         self.solve_times_ms = np.zeros(n_steps)
         self.lidar_times_ms = np.zeros(n_steps)
         self.grid_times_ms = np.zeros(n_steps)
+        self.planner_times_ms = np.zeros(n_steps)
         self.other_times_ms = np.zeros(n_steps)
         self.theta_frontier = np.zeros(n_steps)
         self.frontier_xy = np.zeros((n_steps, 2))
@@ -252,6 +277,7 @@ class LiveSimBuffer:
         self.collisions = np.zeros(n_steps, dtype=bool)
         self.s_wall_max = np.zeros(n_steps)
         self.s_ics = np.zeros(n_steps)
+        self.s_term_align = np.zeros(n_steps)
         self.failsafe_mode = np.zeros(n_steps, dtype=int)
         self.converged = np.zeros(n_steps, dtype=bool)
 
@@ -262,6 +288,12 @@ class LiveSimBuffer:
         self.lidar_hits = np.zeros((n_steps, cfg.lidar_n_rays), dtype=bool)
         self.mapped_free_area = np.zeros(n_steps, dtype=np.float64)
         self.mapped_occ_area = np.zeros(n_steps, dtype=np.float64)
+
+        # Stage 7 local spline, SFCs, v_cap, and active perception logs
+        self.vcap_0 = np.full(n_steps, cfg.max_speed, dtype=np.float64)
+        self.g_vis = np.zeros((n_steps, 2), dtype=np.float64)
+        self.bspline_ctrl = np.zeros((n_steps, 2, cfg.bspline_n_ctrl), dtype=np.float32)
+        self.sfc_corners = np.zeros((n_steps, cfg.horizon, 4, 2), dtype=np.float32)
 
         self.n_completed: int = 0
         self.done: bool = False
