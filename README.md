@@ -67,6 +67,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 ## Open Theoretical Question
 - Formal proof eliminating ICS possibility under $v_{\text{cap}}(\theta)$ + terminal alignment bounds assuming accurate kinematics.
 
-## TODO Items
+## TODO
+- **Stage 7 — SFC Expansion Order & Curves:** Review iterative alternating SFC expansion (`du_step`, `dv_step`) vs. lateral-first/longitudinal-first expansion on tight curves and near interior obstacles (`add_obstacles=True`).
 - TODO (Stage 7 review): Review SFC expansion order (lateral-first vs. longitudinal-first) and how it trades off cornering width vs. longitudinal pinching on curves.
 - TODO (Stage 7 review): Review iterative alternating SFC expansion (du_step=1.0, dv_step=0.5) on tight curves and near interior obstacles.
