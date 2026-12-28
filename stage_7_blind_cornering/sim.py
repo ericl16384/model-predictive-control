@@ -342,15 +342,35 @@ def _run_loop(
             if (
                 last_valid_X is not None
                 and last_valid_V_theta is not None
-                and fail_count == 0
+                and fail_count <= 1
                 and last_valid_X.shape[1] >= cfg.horizon + 1
             ):
-                seed_xy = np.vstack([last_valid_X[:2, 2:].T, last_valid_X[:2, -1:].T])
-                vt_shifted = np.append(last_valid_V_theta[1:], last_valid_V_theta[-1])
+                # NOMINAL (fail_count=0): shift by 1 tick; SHIFTED (fail_count=1): shift by 2 ticks
+                shift = 1 + fail_count
+                tail_xy = np.repeat(last_valid_X[:2, -1:].T, shift, axis=0)
+                seed_xy = np.vstack([last_valid_X[:2, shift + 1 :].T, tail_xy])
+                vt_shifted = np.concatenate(
+                    [last_valid_V_theta[shift:], np.full(shift, last_valid_V_theta[-1])]
+                )
                 s_seed = theta_loc0 + np.cumsum(vt_shifted * cfg.dt)
                 _, dpos_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_seed / cfg.bspline_ctrl_ds)
                 seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
+            elif fail_count >= 2:
+                # EBRAKE: march seeds along the expected braking deceleration profile down to v = 0
+                v_curr = max(float(state[3]), 0.0)
+                a_dec = cfg.a_brake_safe
+                s_seed = np.empty(cfg.horizon, dtype=np.float64)
+                s_acc = theta_loc0
+                for j in range(cfg.horizon):
+                    v_next = max(0.0, v_curr - a_dec * cfg.dt)
+                    s_acc += 0.5 * (v_curr + v_next) * cfg.dt
+                    s_seed[j] = s_acc
+                    v_curr = v_next
+                pos_s, dpos_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_seed / cfg.bspline_ctrl_ds)
+                seed_xy = pos_s.T
+                seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
             else:
+                # Initial tick (no prior plan yet)
                 v_seed = max(float(state[3]), 2.0)
                 s_seed = theta_loc0 + np.arange(1, cfg.horizon + 1) * v_seed * cfg.dt
                 pos_s, dpos_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_seed / cfg.bspline_ctrl_ds)
