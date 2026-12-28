@@ -1032,47 +1032,84 @@ def extract_oriented_rectangle_sfcs(
             u_blk = np.empty(0, dtype=np.float64)
             v_blk = np.empty(0, dtype=np.float64)
 
-        # Step 1: Core longitudinal span covering the 3-circle vehicle body [-0.5, +3.0]
-        u_lo_core = -0.5
-        u_hi_core = 3.0
-        if u_blk.size > 0:
-            in_core_lat = np.abs(v_blk) < w_core
-            if np.any(in_core_lat):
-                u_in = u_blk[in_core_lat]
-                pos_u = u_in[u_in > 0.0]
-                neg_u = u_in[u_in < 0.0]
-                if pos_u.size > 0:
-                    u_hi_core = min(u_hi_core, float(np.min(pos_u)))
-                if neg_u.size > 0:
-                    u_lo_core = max(u_lo_core, float(np.max(neg_u)))
+        # Local frame around seed (sx, sy) aligned with path tangent (tx, ty):
+        #   u_lo, u_hi = back / front edges along tangent (tx, ty)
+        #   v_lo, v_hi = right / left edges along left normal (nx, ny)
+        half_cell = 0.5 * res
+        u_lo, u_hi = -half_cell, half_cell
+        v_lo, v_hi = -half_cell, half_cell
 
-        # Step 2: Expand laterally over the core longitudinal span
-        v_hi = eff_max_lat
-        v_lo = -eff_max_lat
-        if u_blk.size > 0:
-            in_u = (u_blk >= u_lo_core) & (u_blk <= u_hi_core)
-            if np.any(in_u):
-                v_in = v_blk[in_u]
-                pos_v = v_in[v_in > 0.0]
-                neg_v = v_in[v_in < 0.0]
-                if pos_v.size > 0:
-                    v_hi = min(v_hi, float(np.min(pos_v)))
-                if neg_v.size > 0:
-                    v_lo = max(v_lo, float(np.max(neg_v)))
+        can_u_hi = True
+        can_u_lo = True
+        can_v_hi = True
+        can_v_lo = True
 
-        # Step 3: Expand longitudinally over the full lateral span (v_lo, v_hi)
-        u_hi = eff_max_fwd
-        u_lo = -eff_max_back
-        if u_blk.size > 0:
-            in_v = (v_blk > v_lo + 1e-6) & (v_blk < v_hi - 1e-6)
-            if np.any(in_v):
-                u_in = u_blk[in_v]
-                pos_u = u_in[u_in > 0.0]
-                neg_u = u_in[u_in < 0.0]
-                if pos_u.size > 0:
-                    u_hi = min(u_hi, float(np.min(pos_u)))
-                if neg_u.size > 0:
-                    u_lo = max(u_lo, float(np.max(neg_u)))
+        du_step = 1.0  # [m] forward/backward growth per iteration
+        dv_step = 0.5  # [m] lateral growth per iteration (slower so forward reach establishes first)
+        eps = 1e-6
+
+        while can_u_hi or can_u_lo or can_v_hi or can_v_lo:
+            if can_u_hi:
+                u_try = min(eff_max_fwd, u_hi + du_step)
+                if u_blk.size > 0:
+                    hit = (u_blk > u_hi - eps) & (u_blk <= u_try) & (v_blk > v_lo + eps) & (v_blk < v_hi - eps)
+                    if np.any(hit):
+                        u_hi = max(u_hi, float(np.min(u_blk[hit])))
+                        can_u_hi = False
+                    else:
+                        u_hi = u_try
+                else:
+                    u_hi = u_try
+                if u_hi >= eff_max_fwd - eps:
+                    can_u_hi = False
+
+            if can_u_lo:
+                u_try = max(-eff_max_back, u_lo - du_step)
+                if u_blk.size > 0:
+                    hit = (u_blk < u_lo + eps) & (u_blk >= u_try) & (v_blk > v_lo + eps) & (v_blk < v_hi - eps)
+                    if np.any(hit):
+                        u_lo = min(u_lo, float(np.max(u_blk[hit])))
+                        can_u_lo = False
+                    else:
+                        u_lo = u_try
+                else:
+                    u_lo = u_try
+                if u_lo <= -eff_max_back + eps:
+                    can_u_lo = False
+
+            if can_v_hi:
+                v_try = min(eff_max_lat, v_hi + dv_step)
+                if u_blk.size > 0:
+                    hit = (v_blk > v_hi - eps) & (v_blk <= v_try) & (u_blk > u_lo + eps) & (u_blk < u_hi - eps)
+                    if np.any(hit):
+                        v_hi = max(v_hi, float(np.min(v_blk[hit])))
+                        can_v_hi = False
+                    else:
+                        v_hi = v_try
+                else:
+                    v_hi = v_try
+                if v_hi >= eff_max_lat - eps:
+                    can_v_hi = False
+
+            if can_v_lo:
+                v_try = max(-eff_max_lat, v_lo - dv_step)
+                if u_blk.size > 0:
+                    hit = (v_blk < v_lo + eps) & (v_blk >= v_try) & (u_blk > u_lo + eps) & (u_blk < u_hi - eps)
+                    if np.any(hit):
+                        v_lo = min(v_lo, float(np.max(v_blk[hit])))
+                        can_v_lo = False
+                    else:
+                        v_lo = v_try
+                else:
+                    v_lo = v_try
+                if v_lo <= -eff_max_lat + eps:
+                    can_v_lo = False
+
+        # Trim lateral edges (v_lo = right wall, v_hi = left wall) slightly inward by 0.5*res
+        # to keep a clean margin away from jagged occupancy-grid wall pixels.
+        if (v_hi - v_lo) > res:
+            v_hi -= half_cell
+            v_lo += half_cell
 
         # Record unshrunk obstacle-free rectangle corners for visualization
         corners_local = np.array([
