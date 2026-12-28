@@ -340,7 +340,7 @@ def _run_loop(
             theta_frontier_loc = local_sp["theta_frontier_loc"]
 
             if last_valid_X is not None and fail_count == 0 and last_valid_X.shape[1] >= cfg.horizon + 1:
-                seed_xy = np.vstack([last_valid_X[:2, 2:].T, last_valid_X[:2, -1:]])
+                seed_xy = np.vstack([last_valid_X[:2, 2:].T, last_valid_X[:2, -1:].T])
                 seed_headings = np.append(last_valid_X[2, 2:], last_valid_X[2, -1])
             else:
                 v_seed = max(float(state[3]), 2.0)

@@ -620,7 +620,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         tot_ms_f = solve_ms[frame] + lidar_ms[frame] + grid_ms[frame] + planner_ms[frame] + other_ms[frame]
         hud_text.set_text(
             f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{vcap_0_arr[frame]:4.1f} m/s | {dist_str} | "
-            f"front = {d_visible[frame]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}"
+            f"front = {d_visible[frame]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}\n"
             f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {min_clearance[frame]:+5.2f} m | "
             f"free = {mapped_free_area[frame]:5.0f} m² | mode = {fs_label} | "
             f"tick = {tot_ms_f:4.1f} ms (mpc {solve_ms[frame]:4.1f}, sfc {planner_ms[frame]:3.1f})"
