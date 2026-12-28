@@ -62,14 +62,14 @@ class SimConfig:
     bspline_n_ctrl: int = 50                   # [-] M control points in local NLP spline window
     bspline_ctrl_ds: float = 3.0               # [m] nominal arc-length spacing per control point
     bspline_n_back: int = 3                    # [-] control points anchored behind vehicle
-    bspline_smooth_iters: int = 18             # [-] Gauss-Seidel minimum-curvature relaxation sweeps
+    bspline_smooth_iters: int = 0              # [-] temporarily disabled (0) to isolate SFC/control behavior
     bspline_smooth_omega: float = 0.45         # [-] under-relaxation factor for biharmonic update
 
     # Stage 7: Per-Knot Safe Flight Corridors (Oriented Rectangles, K_max = 4)
-    use_sfcs: bool = False                     # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
+    use_sfcs: bool = True                      # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
     sfc_k_max: int = 4                         # [-] fixed half-space count per knot (padded)
     sfc_max_lat: float = 12.0                  # [m] max lateral expansion per side from seed
-    sfc_max_long_fwd: float = 8.0              # [m] max forward expansion from seed
+    sfc_long_fwd_margin: float = 20.0          # [m] extra buffer beyond footprint + cushion + 1-tick travel
     sfc_max_long_back: float = 5.0             # [m] max backward expansion from seed
 
     # Stage 7: Active Blind-Corner Perception (Delayed Linearized Frontier Shift)
@@ -103,7 +103,7 @@ class SimConfig:
     w_c: float = 0.01                          # contouring error weight; tiny tie-breaker (corridor-driven)
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
-    w_wall: float = 40.0                       # normalized speed-dependent cubic SFC cushion weight
+    w_wall: float = 0.0                        # normalized speed-dependent cubic SFC cushion weight (0 disables; keep d_0/tau_lat > 0 to avoid /0)
     w_psi: float = 0.0                         # small heading alignment weight
     w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
@@ -150,6 +150,18 @@ class SimConfig:
         horizon_reach = self.horizon * self.dt * self.max_speed + self.front_reach
         stop_dist = self.max_speed * self.t_delay + (self.max_speed ** 2) / (2.0 * self.a_brake_safe)
         return horizon_reach + stop_dist + 5.0
+
+    @property
+    def sfc_max_long_fwd(self) -> float:
+        """Programmatic forward SFC reach: front footprint + half-cell + max cushion + 1-tick travel + margin."""
+        max_cushion = self.wall_margin_base + self.wall_margin_tau * self.max_speed if self.w_wall > 0.0 else 0.0
+        return (
+            self.front_reach
+            + 0.5 * self.grid_res
+            + max_cushion
+            + self.max_speed * self.dt
+            + self.sfc_long_fwd_margin
+        )
 
     @property
     def w_wall_lin(self) -> float:
