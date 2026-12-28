@@ -236,10 +236,11 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     (horizon_other_line,) = ax_map.plot([], [], "-", color="#ff7f0e", lw=1.0, zorder=5.0, label="MPC: other")
     (horizon_accel_line,) = ax_map.plot([], [], "-", color="#ffd700", lw=1.0, zorder=5.0, label="MPC: fric+accel")
     (horizon_brake_line,) = ax_map.plot([], [], "-", color="#d62728", lw=1.0, zorder=5.0, label="MPC: fric+brake")
+    (ebrake_trail_line,) = ax_map.plot([], [], "-", color="#ff0040", lw=2.0, zorder=5.5, label="Driven: EBRAKE")
 
-    # Active perception visibility gradient indicator (drawn from vehicle center when |g_vis| > 0)
+    # Active perception visibility gradient indicator (drawn underneath blue path for all driven steps)
     (vis_grad_line,) = ax_map.plot(
-        [], [], "-", color="#32cd32", lw=2.4, zorder=7.2, label="Active vis grad"
+        [], [], "-", color="#32cd32", lw=1.5, zorder=3.6, label="Active vis grad"
     )
     (lidar_hits_plot,) = ax_map.plot([], [], ".", color="#ff1a1a", ms=3.2, mew=0, zorder=7.5, label="LiDAR hits")
 
@@ -364,6 +365,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     map_artists.extend(obstacle_patches)
     map_artists.extend([
         sfc_polys,
+        vis_grad_line,
         trail_line,
         spline_rest_line,
         local_bspline_line,
@@ -372,9 +374,9 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         horizon_other_line,
         horizon_accel_line,
         horizon_brake_line,
+        ebrake_trail_line,
         car_patch,
         *circle_patches,
-        vis_grad_line,
         lidar_hits_plot,
         map_legend,
     ])
@@ -563,11 +565,22 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         else:
             local_bspline_line.set_data([], [])
 
-        gv = g_vis_arr[frame]
-        gv_norm = float(np.hypot(gv[0], gv[1]))
-        if gv_norm > 1e-3:
-            scale = min(6.0, 0.8 * gv_norm) / gv_norm
-            vis_grad_line.set_data([x, x + gv[0] * scale], [y, y + gv[1] * scale])
+        gvs_hist = g_vis_arr[: frame + 1]
+        gv_norms = np.hypot(gvs_hist[:, 0], gvs_hist[:, 1])
+        gv_norm = float(gv_norms[frame])
+        valid_gv = np.nonzero(gv_norms > 1e-3)[0]
+        if valid_gv.size > 0:
+            n_v = valid_gv.size
+            scales = np.minimum(6.0, 0.8 * gv_norms[valid_gv]) / gv_norms[valid_gv]
+            vx0 = states[valid_gv, 0]
+            vy0 = states[valid_gv, 1]
+            vxs = np.full(3 * n_v, np.nan, dtype=np.float64)
+            vys = np.full(3 * n_v, np.nan, dtype=np.float64)
+            vxs[0::3] = vx0
+            vxs[1::3] = vx0 + gvs_hist[valid_gv, 0] * scales
+            vys[0::3] = vy0
+            vys[1::3] = vy0 + gvs_hist[valid_gv, 1] * scales
+            vis_grad_line.set_data(vxs, vys)
         else:
             vis_grad_line.set_data([], [])
 
@@ -586,6 +599,13 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             cp.center = (cx, cy)
 
         trail_line.set_data(states[: frame + 1, 0], states[: frame + 1, 1])
+        if frame > 0:
+            eb_x, eb_y = _build_masked_segments(
+                states[: frame + 1, 0], states[: frame + 1, 1], failsafe_mode[:frame] == 2
+            )
+            ebrake_trail_line.set_data(eb_x, eb_y)
+        else:
+            ebrake_trail_line.set_data([], [])
 
         X_pred_f = preds[frame]
         horizon_dots_line.set_data(X_pred_f[0, :], X_pred_f[1, :])
