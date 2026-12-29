@@ -17,7 +17,7 @@ class SimConfig:
     # Vehicle & physics parameters
     wheelbase: float = 2.5                     # [m]
     max_steer: float = np.deg2rad(35.0)        # [rad]
-    max_steer_rate: float = np.deg2rad(500.0)  # [rad/s]
+    max_steer_rate: float = np.deg2rad(50.0)   # [rad/s] realistic front-wheel steer rate (~1.4 s lock-to-lock, ~600 deg/s steering wheel on 12:1 rack)
     max_accel: float = 4.5                     # [m/s^2] low-speed torque limit
     max_brake: float = -6.0                    # [m/s^2]
     power_to_mass: float = 44.0                # [W/kg] = P_max / m (caps high-speed accel)
