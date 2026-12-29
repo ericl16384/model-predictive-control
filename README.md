@@ -74,6 +74,11 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 ## Open Theoretical Question
 - Formal proof eliminating ICS possibility under $v_{\text{cap}}(\theta)$ + terminal alignment bounds assuming accurate kinematics.
 
+## Documentation Conventions
+- Keep actual current implementation details in `README.md`.
+- Keep future ideas and brainstorming in [`brainstorming.md`](brainstorming.md).
+- When completing a stage and handing off to the next, suggest writing a local `README.md` inside the finished stage folder to consolidate an accurate representation of that stage's implementation, including both implementation details and the updates/upgrades implemented since the previous stage.
+
 ## TODO
 - **Stage 7 — Braking Spline (Anti-ICS Replacement):** Design and implement the "braking spline" Anti-ICS concept to replace centerline-curvature `v_cap(theta)` (currently disabled via `use_vcap = False`).
 - **Stage 7 — Active Perception Mathematical Grounding:** Investigate the mathematical grounding of `g_vis · (p_k - p_0)` (world-frame displacement vs. spline-local lateral offset) on curving blind corners.
