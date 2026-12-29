@@ -26,7 +26,7 @@
 ---
 
 ## Simulation Event Text Log
-- Log notable simulation events (crashes/collisions, `EBRAKE` activations, solver failures, failsafe transitions, etc.) to a text file for clear post-run review and debugging.
+- Log notable simulation events (crashes/collisions, `FAILSAFE_BRAKE` activations, Emergency Braking (ICS), solver failures, failsafe transitions, etc.) to a text file for clear post-run review and debugging.
 
 ---
 

@@ -141,9 +141,9 @@ def compute_min_wall_clearance(
     return min_clr
 
 
-# --- Numerical Failsafe Ladder (n+2+ Emergency Braking & Distance-Tracked Steering) ---
+# --- Numerical Failsafe Ladder (n+2+ Failsafe Braking & Distance-Tracked Steering) ---
 
-def compute_ebrake_control(
+def compute_failsafe_brake_control(
     state: np.ndarray,
     ref_xy: np.ndarray,
     cfg: SimConfig,
@@ -356,7 +356,7 @@ def _run_loop(
                 _, dpos_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_seed / cfg.bspline_ctrl_ds)
                 seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
             elif fail_count >= 2:
-                # EBRAKE: march seeds along the expected braking deceleration profile down to v = 0
+                # FAILSAFE_BRAKE: march seeds along the expected braking deceleration profile down to v = 0
                 v_curr = max(float(state[3]), 0.0)
                 a_dec = cfg.a_brake_safe
                 s_seed = np.empty(cfg.horizon, dtype=np.float64)
@@ -443,7 +443,7 @@ def _run_loop(
                 else:
                     fs_mode = 2
                     ref_xy = last_valid_X[:2, :].T if last_valid_X is not None else buf.track["center"]
-                    u_cmd = compute_ebrake_control(state, ref_xy, cfg)
+                    u_cmd = compute_failsafe_brake_control(state, ref_xy, cfg)
                     v_theta_cmd = float(state[3])
                     X_pred = (
                         last_valid_X
@@ -587,7 +587,7 @@ if __name__ == "__main__":
         f"Max s_wall / s_ics / s_term: {np.max(results['s_wall_max']):.4f} m / "
         f"{np.max(results['s_ics']):.4f} m/s / {np.max(results['s_term_align']):.4f}"
     )
-    print(f"Failsafe ticks:     {n_fs} (SHIFTED={int(np.sum(results['failsafe_mode']==1))}, EBRAKE={int(np.sum(results['failsafe_mode']==2))})")
+    print(f"Failsafe ticks:     {n_fs} (SHIFTED={int(np.sum(results['failsafe_mode']==1))}, FAILSAFE_BRAKE={int(np.sum(results['failsafe_mode']==2))})")
     print(f"Max / Final speed:  {np.max(results['states'][:, 3]):.2f} / {results['states'][-1, 3]:.2f} m/s")
     print(f"Peak |a_total|:     {np.max(a_tot):.2f} / {cfg.mu * cfg.g:.2f} m/s^2 (mu*g)")
     print(

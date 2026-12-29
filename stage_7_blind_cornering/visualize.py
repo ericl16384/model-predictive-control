@@ -22,7 +22,7 @@ from save_load import LiveSimBuffer
 from sim import get_car_circles, start_live_simulation
 from world import OccupancyGrid, eval_uniform_cubic_bspline_2d
 
-FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "EBRAKE"}
+FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "FAILSAFE_BRAKE"}
 
 
 def car_polygon_points(x: float, y: float, psi: float, length: float = 3.2, width: float = 1.6) -> np.ndarray:
@@ -236,7 +236,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     (horizon_other_line,) = ax_map.plot([], [], "-", color="#ff7f0e", lw=1.0, zorder=5.0, label="MPC: other")
     (horizon_accel_line,) = ax_map.plot([], [], "-", color="#ffd700", lw=1.0, zorder=5.0, label="MPC: fric+accel")
     (horizon_brake_line,) = ax_map.plot([], [], "-", color="#d62728", lw=1.0, zorder=5.0, label="MPC: fric+brake")
-    (ebrake_trail_line,) = ax_map.plot([], [], "-", color="#ff0040", lw=2.0, zorder=5.5, label="Driven: EBRAKE")
+    (failsafe_brake_trail_line,) = ax_map.plot([], [], "-", color="#ff0040", lw=2.0, zorder=5.5, label="Driven: FAILSAFE_BRAKE")
 
     # Active perception visibility gradient indicator (drawn underneath blue path for all driven steps)
     (vis_grad_line,) = ax_map.plot(
@@ -374,7 +374,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         horizon_other_line,
         horizon_accel_line,
         horizon_brake_line,
-        ebrake_trail_line,
+        failsafe_brake_trail_line,
         car_patch,
         *circle_patches,
         lidar_hits_plot,
@@ -603,9 +603,9 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             eb_x, eb_y = _build_masked_segments(
                 states[: frame + 1, 0], states[: frame + 1, 1], failsafe_mode[:frame] == 2
             )
-            ebrake_trail_line.set_data(eb_x, eb_y)
+            failsafe_brake_trail_line.set_data(eb_x, eb_y)
         else:
-            ebrake_trail_line.set_data([], [])
+            failsafe_brake_trail_line.set_data([], [])
 
         X_pred_f = preds[frame]
         horizon_dots_line.set_data(X_pred_f[0, :], X_pred_f[1, :])
