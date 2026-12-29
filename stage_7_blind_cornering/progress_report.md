@@ -163,11 +163,37 @@ When `use_sfcs = True`, [`config.py`](file:///c:/git/ericl16384_model_predictive
 
 ---
 
-## 5. Questions for You to Check
+## 5. User Verification & Observations
 
-If you inspect your existing dashboard / saved run (`sim_save.npz`), these three checks will directly confirm each mechanism:
+Direct inspection of the existing dashboard confirmed the primary findings:
 
-1. **Lap 2+ (fully mapped, `|g_vis| = 0`):** Does the HUD show `v` riding right against `vcap_0` ($\sim 8\text{–}9\text{ m/s}$) through the hairpin and 90° turns? *(Confirms `v_cap` is the active ceiling even after mapping.)*
-2. **Lap 1 blind corners:** Right when the green `g_vis` lines appear approaching a turn, does the MPC horizon immediately collapse / show heavy red braking before turn entry? *(Confirms the `g_vis · (p_k - p_0)` sign-inversion bug.)*
-3. **Lap 2+ bottom straight (130 m):** What peak speed does the car reach before braking for the hairpin—does it still climb to ~20+ m/s on the straight and brake very early, or stay slow even on the straight?
+1. **Lap 2+ corners (`v_cap` ceiling):** Confirmed — `v_cap` actively caps corner speed to about **$8\text{ m/s}$**.
+2. **Lap 1 blind corners (`g_vis` visual cue):** When the green `Active vis grad` line appears, it pulls the car away from the blind corner to open sightlines (no obvious pull into the corner was observed visually). The mathematical grounding of world-frame `g_vis · (p_k - p_0)` on curving paths has been recorded as a `README.md` TODO for further investigation.
+3. **Lap 2+ bottom straight (130 m):** Peak speed reaches about **$20\text{ m/s}$**, where the car is still accelerating before getting capped by `v_cap(0)`.
+
+---
+
+## 6. Decisions & Cleanup Actions Taken
+
+To close out loose ends before starting the next context session:
+
+### Code Changes Applied
+- **Disabled `v_cap` cleanly via config (`use_vcap: bool = False`):**
+  - [`config.py`](file:///c:/git/ericl16384_model_predictive_control/stage_7_blind_cornering/config.py): Added `use_vcap: bool = False` so the upcoming **braking-spline** Anti-ICS replacement can be implemented without hindrance.
+  - [`mpc.py`](file:///c:/git/ericl16384_model_predictive_control/stage_7_blind_cornering/mpc.py): `apply_vcap_constraint()` returns `0` immediately when `not cfg.use_vcap`, and `S_ics` is pinned to `0.0` (avoiding unconstrained free variables in IPOPT).
+  - [`sim.py`](file:///c:/git/ericl16384_model_predictive_control/stage_7_blind_cornering/sim.py): Skips `compute_kamm_vcap()` when `not cfg.use_vcap`, passing a flat `cfg.max_speed` profile and `vcap_0 = cfg.max_speed`.
+- **Removed hardcoded terminal contouring bound (`e_c_term_max`):**
+  - Removed `e_c_term_max = 2.5` from [`config.py`](file:///c:/git/ericl16384_model_predictive_control/stage_7_blind_cornering/config.py) and removed `S_term_ec` / its two constraints, cost term, initialization, and log contribution from [`mpc.py`](file:///c:/git/ericl16384_model_predictive_control/stage_7_blind_cornering/mpc.py). Lateral safety at $k = N$ is already enforced by the 3-circle wall/SFC constraints; heading alignment (`e_psi_term_max`) remains intact.
+
+### Documentation & Next-Session Roadmap (`README.md`)
+Updated [`README.md`](file:///c:/git/ericl16384_model_predictive_control/README.md) with:
+- **Config Hygiene policy:** Keep tunable and geometric constants in `config.py` (or derive them programmatically) rather than hardcoding literals in solver/world code.
+- **Stage 7 Feature Reactivation Checklist:** Organized under Stage 7 in the roadmap (`use_vcap`, `use_sfcs`, `bspline_smooth_iters`, `w_wall`, `add_obstacles`).
+- **Stage 7 TODOs:**
+  - Design and implement the **"braking spline"** Anti-ICS replacement for centerline `v_cap(theta)`.
+  - Investigate the mathematical grounding of `g_vis · (p_k - p_0)` on curving blind corners.
+  - Ground `sfc_long_fwd_margin` in vehicle kinematics (replacing `20.0 m`) and prioritize lateral expansion over the tight chassis core on curves.
+  - Derive `circle_offsets` and `circle_radius` programmatically in `config.py` from chassis dimensions.
+  - Decide initial-tick SFC seeding when no prior path exists.
+  - Track reactivation of all 5 currently disabled Stage 7 toggles.
 

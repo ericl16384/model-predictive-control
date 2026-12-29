@@ -41,6 +41,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
   - **Cadence:** Global D\* Lite + B-spline replanning at **2 Hz + hard validity interrupts** (newly obstructed path, large off-path deviation, lap rollover). Forward-only **SFCs + $v_{\text{cap}}(\theta)$ rebuilt every MPC tick**.
   - **Real-Time / Parallelism Note:** All global planning and map-processing tasks must eventually be interruptible and run asynchronously in parallel (with continuous incremental maintenance / optimistic-heuristic reuse for the pessimistic D\* Lite to avoid Lap-1-closure latency spikes).
 - **Stage 12 Upgrades (Sim-to-Real):** F1TENTH Gym, noisy LiDAR, EKF/UKF state estimation, traction-loss detection/handling, actuation latency calibration, fixed non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark), and `acados` SQP-RTI port.
+- **Config Hygiene:** Keep tunable and geometric constants in `config.py` (or derive them programmatically from vehicle/track geometry) rather than hardcoding numeric limits in solver or world code.
 
 ---
 
@@ -57,7 +58,13 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 4. **Anti-ICS *(Done — Stress Tests Deferred to Stage 9)*:** Unified always-feasible solver, horizon-scaled exact-penalty slacks, 3-circle footprint, failsafe ladder, live blitted viz, atomic `.npz` save/resume.
 5. **LiDAR *(Done)*:** 270-ray LiDAR + raw clamped log-odds `OccupancyGrid`, footprint-wide frontier extraction, per-step scan checkpointing.
 6. **Wide Circuit, Asymmetric Splines, World Abstraction & Profiling *(Done)*:** Consolidated world/track/obstacle generation into `world.py`, asymmetric `hw_left`/`hw_right` splines, `wide_circuit` (~15 m width, 130 m straight with 1/3-down start, narrow spot, hairpin, optional circular obstacles), 4-panel telemetry with color-coded MPC/accel limits and stacked compute-time profiler.
-7. **Zero-Rebuild MPCC, Multi-Knot $v_{\text{cap}}(\theta)$, SFCs & Active Perception *(In Progress — Completing Multi-Lap Runs, Tuning Speed & Cornering)*:** Geometric LiDAR wedge rasterization, native parametric `ca.bspline` (`opti.parameter(2, M)`) with frontier-frozen minimum-curvature smoothing (currently disabled while tuning), path-aligned iterative alternating oriented-rectangle SFCs (`K_max = 4` padded), deceleration-seeded `EBRAKE` SFC fallback, multi-knot backward-integrated $v_{\text{cap}}(\theta_k)$ across $k = 1 \dots N$ + terminal alignment bounds ($e_{c,N}, e_{\psi,N}$), physics-coupled delayed-shift active perception, and `EBRAKE` / historical `g_vis` dashboard overlays.
+7. **Zero-Rebuild MPCC, Multi-Knot $v_{\text{cap}}(\theta)$, SFCs & Active Perception *(In Progress — Cleanup Complete, Ready for Braking-Spline Anti-ICS)*:** Geometric LiDAR wedge rasterization, native parametric `ca.bspline` (`opti.parameter(2, M)`), path-aligned iterative alternating oriented-rectangle SFCs (`K_max = 4` padded), deceleration-seeded `EBRAKE` SFC fallback, terminal heading alignment bound (`e_psi_term_max`; hardcoded `e_c_term_max` removed), physics-coupled delayed-shift active perception, and `EBRAKE` / historical `g_vis` dashboard overlays.
+   - **Feature Reactivation Checklist (Currently Disabled):**
+     - [ ] `use_vcap` (`False`) — replace/reactivate via the braking-spline Anti-ICS design.
+     - [ ] `use_sfcs` (`False`) — reactivate after grounding `sfc_long_fwd_margin` in kinematics and prioritizing lateral expansion.
+     - [ ] `bspline_smooth_iters` (`0`) — reactivate frontier-frozen minimum-curvature spline smoothing.
+     - [ ] `w_wall` (`0.0`) — reactivate speed-dependent cubic wall cushion.
+     - [ ] `add_obstacles` (`False`) — enable interior circular obstacles to verify SFC avoidance.
 8. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic/pessimistic) with $\beta$ suboptimality-ratio trigger and hysteresis, 2 Hz + validity-interrupt replanning, $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$. *(Revisit unknown-region spline smoothing here.)*
 9. **Forked Track-Maze, Planner Viz & Deferred Stress Tests:** Forked track-maze with promising dead ends, `matplotlib` rendering of D\* path + SFCs + $v_{\text{cap}}$, plus deferred Stage 4 failsafe ladder and exact-penalty horizon-scaling tests.
 10. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, tight recovery maneuvers.
@@ -68,7 +75,9 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 - Formal proof eliminating ICS possibility under $v_{\text{cap}}(\theta)$ + terminal alignment bounds assuming accurate kinematics.
 
 ## TODO
-- **Stage 7 — Slow/Tight Cornering Diagnosis & Tuning:** Diagnose why Stage 7 corners slower and tighter than Stage 6 despite completing multiple laps, then re-evaluate spline smoothing (`bspline_smooth_iters`), cubic wall cushion (`w_wall`), and reducing `sfc_long_fwd_margin` back to a tight value.
-- **Stage 7 — SFC Expansion Order & Curves:** Review iterative alternating SFC expansion (`du_step=1.0`, `dv_step=0.5`) vs. lateral-first/longitudinal-first expansion on tight curves and near interior obstacles (`add_obstacles=True`), and how it trades off cornering width vs. longitudinal pinching.
+- **Stage 7 — Braking Spline (Anti-ICS Replacement):** Design and implement the "braking spline" Anti-ICS concept to replace centerline-curvature `v_cap(theta)` (currently disabled via `use_vcap = False`).
+- **Stage 7 — Active Perception Mathematical Grounding:** Investigate the mathematical grounding of `g_vis · (p_k - p_0)` (world-frame displacement vs. spline-local lateral offset) on curving blind corners.
+- **Stage 7 — SFC Kinematics & Lateral-First Expansion:** Ground `sfc_long_fwd_margin` in vehicle kinematics (replacing the `20.0 m` margin), prioritize lateral expansion over the tight chassis core on tight curves, and validate near interior obstacles (`add_obstacles = True`).
+- **Stage 7 — Programmatic 3-Circle Footprint:** Derive `circle_offsets` and `circle_radius` programmatically in `config.py` from chassis dimensions (length, width, rear overhang, circle count) instead of hardcoded numeric literals.
 - **Stage 7 — Initial Solver Step SFC Seeding:** Decide how SFC seeds should be placed on the initial solver step when no prior path has been generated yet.
-- In stage 7, why does the car like to take turns so slow and tight (even with SFCs disabled)?
+- **Stage 7 — Feature Reactivation Checklist:** Once the braking-spline Anti-ICS and SFC fixes land, reactivate and verify each disabled toggle listed under Stage 7 above (`use_vcap`, `use_sfcs`, `bspline_smooth_iters`, `w_wall`, `add_obstacles`).
