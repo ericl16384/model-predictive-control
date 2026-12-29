@@ -386,7 +386,11 @@ def _run_loop(
                 sfc_Ay = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
                 sfc_b = np.ones((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
                 sfc_corners = np.zeros((cfg.horizon, 4, 2), dtype=np.float64)
-            vcap_ctrl, vcap_0 = compute_kamm_vcap(ctrl_pts, theta_loc0, theta_frontier_loc, cfg)
+            if cfg.use_vcap:
+                vcap_ctrl, vcap_0 = compute_kamm_vcap(ctrl_pts, theta_loc0, theta_frontier_loc, cfg)
+            else:
+                vcap_ctrl = np.full(cfg.vcap_n_knots, cfg.max_speed, dtype=np.float64)
+                vcap_0 = float(cfg.max_speed)
             g_vis = estimate_visibility_gradient(
                 state[0], state[1], state[2], theta, theta_frontier, spline, occ_grid, cfg
             )

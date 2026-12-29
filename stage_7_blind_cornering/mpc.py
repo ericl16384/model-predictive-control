@@ -297,7 +297,6 @@ class KinematicMPCC:
         self.S = self.opti.variable(self.N + 1)
         self.S_wall = self.opti.variable(self.N)
         self.S_ics = self.opti.variable(self.N)
-        self.S_term_ec = self.opti.variable(1)
         self.S_term_epsi = self.opti.variable(1)
 
         # Runtime parameters (zero solver rebuilds across ticks/replanning)
@@ -375,6 +374,8 @@ class KinematicMPCC:
 
         def apply_vcap_constraint(x_k, theta_k, k_step):
             """Multi-knot v_cap(theta_k) with Delayed-Shift active perception rule."""
+            if not cfg.use_vcap:
+                return 0
             knot_idx = k_step - 1
             if k_step <= cfg.vis_shift_k_safe:
                 theta_eff = theta_k
@@ -429,10 +430,8 @@ class KinematicMPCC:
         v_N = self.X[3, self.N]
         ics_cost_N = apply_vcap_constraint(self.X[:, self.N], self.Theta[self.N], self.N)
 
-        # Tightened terminal alignment bounds (softened with exact-penalty slacks)
+        # Tightened terminal heading alignment bound (softened with exact-penalty slack)
         e_psi_lim = 1.0 - float(np.cos(cfg.e_psi_term_max))
-        self.opti.subject_to(e_c_N <= cfg.e_c_term_max + self.S_term_ec)
-        self.opti.subject_to(-e_c_N <= cfg.e_c_term_max + self.S_term_ec)
         self.opti.subject_to(e_psi_N <= e_psi_lim + self.S_term_epsi)
 
         cost += (
@@ -445,7 +444,7 @@ class KinematicMPCC:
             + cfg.w_wall_lin * s_w_N
             + cfg.w_imp * s_w_N * (v_N**2)
             + ics_cost_N
-            + cfg.w_term_align_lin * (self.S_term_ec + self.S_term_epsi)
+            + cfg.w_term_align_lin * self.S_term_epsi
             + cfg.w_slack_lin * self.S[self.N]
             + cfg.w_slack_quad * (self.S[self.N] ** 2)
         )
@@ -469,8 +468,10 @@ class KinematicMPCC:
         self.opti.subject_to(self.opti.bounded(0.0, self.V_theta, cfg.max_speed))
         self.opti.subject_to(self.S >= 0.0)
         self.opti.subject_to(self.S_wall >= 0.0)
-        self.opti.subject_to(self.S_ics >= 0.0)
-        self.opti.subject_to(self.S_term_ec >= 0.0)
+        if cfg.use_vcap:
+            self.opti.subject_to(self.S_ics >= 0.0)
+        else:
+            self.opti.subject_to(self.S_ics == 0.0)
         self.opti.subject_to(self.S_term_epsi >= 0.0)
 
         opts = {
@@ -562,7 +563,6 @@ class KinematicMPCC:
         self.opti.set_initial(self.S, np.zeros(self.N + 1))
         self.opti.set_initial(self.S_wall, np.zeros(self.N))
         self.opti.set_initial(self.S_ics, np.zeros(self.N))
-        self.opti.set_initial(self.S_term_ec, 0.0)
         self.opti.set_initial(self.S_term_epsi, 0.0)
 
         t0 = time.perf_counter()
@@ -575,7 +575,7 @@ class KinematicMPCC:
             V_theta_opt = np.array(sol.value(self.V_theta)).flatten()
             s_wall_val = np.array(sol.value(self.S_wall)).flatten()
             s_ics_val = np.array(sol.value(self.S_ics)).flatten()
-            s_term_val = float(sol.value(self.S_term_ec)) + float(sol.value(self.S_term_epsi))
+            s_term_val = float(sol.value(self.S_term_epsi))
         except RuntimeError:
             solve_ms = (time.perf_counter() - t0) * 1000.0
             return {

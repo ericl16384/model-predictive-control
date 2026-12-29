@@ -53,8 +53,8 @@ class SimConfig:
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
     a_lat_safe_ratio: float = 0.7              # [-] conservative cornering friction fraction for v_cap
+    use_vcap: bool = False                     # Disabled while preparing braking-spline Anti-ICS replacement
     vcap_n_knots: int = 50                     # [-] 1D uniform cubic B-spline control points for v_cap
-    e_c_term_max: float = 2.5                  # [m] tightened terminal contouring bound
     e_psi_term_max: float = np.deg2rad(25.0)   # [rad] tightened terminal heading alignment bound
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
 
