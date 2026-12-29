@@ -41,3 +41,8 @@ Also, we can convert select sections of the code to Rust (such as the MPC solver
 
 
 However, why use a spline for this? I only thought to use a spline because of I heard that it is cheap to smooth the curvature of a spline and I wanted to adapt that functionality to this use case. Do the current project splines match the physical kinematics very well? Maybe we should choose an alternative smooth function that is still cheap to adapt?
+
+---
+
+### Backward Integration Alternative (Added Idea)
+Instead of forward-integrating from $v_N$ with an artificial "braking = 0 when over-friction" rule (which can keep speed high past a kink and leave residual speed at $\theta_{\text{frontier}}$), **backward-integrate** from $v(\theta_{\text{frontier}}) = 0$ along the braking spline under Kamm's circle to compute the maximum safe entry speed $v_{\text{entry,max}}$. This avoids the zero-braking edge case and yields a clean violation metric: $\max(0,\; v_N - v_{\text{entry,max}})$.
