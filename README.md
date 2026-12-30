@@ -105,16 +105,6 @@ This section records unresolved theoretical proofs governing the safety guarante
 
 ---
 
-## Documentation Conventions
-
-This section defines where current implementation notes, future ideas, and stage handoff summaries belong.
-
-- Keep actual current implementation details in `README.md`.
-- Keep future ideas and brainstorming in [`brainstorming.md`](brainstorming.md).
-- When completing a stage and handing off to the next, suggest writing a local `README.md` inside the finished stage folder to consolidate an accurate representation of that stage's implementation, including both implementation details and the updates/upgrades implemented since the previous stage.
-
----
-
 ## TODO
 
 Open engineering tasks, investigations, and upgrades organized by implementation topic—ready to be prioritized and folded into upcoming roadmap stages.
@@ -143,3 +133,13 @@ Open engineering tasks, investigations, and upgrades organized by implementation
 
 ### Theory & Learning Primers
 - **Learning Primer — Smooth Analytical Gradients in IPOPT:** Create a short learning primer explaining why IPOPT requires smooth analytical gradients (and why discrete polygon switching or non-differentiable outer-loop checks break interior-point convergence).
+
+---
+
+## Documentation Conventions
+
+This section defines where current implementation notes, future ideas, and stage handoff summaries belong.
+
+- Keep actual current implementation details in `README.md`.
+- Keep future ideas and brainstorming in [`brainstorming.md`](brainstorming.md).
+- When completing a stage and handing off to the next, suggest writing a local `README.md` inside the finished stage folder to consolidate an accurate representation of that stage's implementation, including both implementation details and the updates/upgrades implemented since the previous stage.
