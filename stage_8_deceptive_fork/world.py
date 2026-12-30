@@ -7,6 +7,7 @@ Active Perception Visibility Gradient).
 Depends only on `config.py`.
 """
 
+import contourpy
 import numpy as np
 
 from config import SimConfig
@@ -335,7 +336,233 @@ def generate_wide_circuit(n_points: int = 1600, add_obstacles: bool = False) -> 
     }
 
 
+def _rdp_simplify_open(pts: np.ndarray, tol: float) -> np.ndarray:
+    """Iterative Ramer-Douglas-Peucker simplification for an open polyline (N, 2)."""
+    n = len(pts)
+    if n <= 2 or tol <= 0.0:
+        return pts.copy()
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = True
+    keep[n - 1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 - i0 <= 1:
+            continue
+        p0 = pts[i0]
+        p1 = pts[i1]
+        v = p1 - p0
+        v_len_sq = float(v[0] * v[0] + v[1] * v[1])
+        seg_pts = pts[i0 + 1 : i1]
+        if v_len_sq < 1e-12:
+            dists = np.hypot(seg_pts[:, 0] - p0[0], seg_pts[:, 1] - p0[1])
+        else:
+            cross = np.abs((seg_pts[:, 0] - p0[0]) * v[1] - (seg_pts[:, 1] - p0[1]) * v[0])
+            dists = cross / np.sqrt(v_len_sq)
+        rel_idx = int(np.argmax(dists))
+        if dists[rel_idx] > tol:
+            mid = i0 + 1 + rel_idx
+            keep[mid] = True
+            stack.append((i0, mid))
+            stack.append((mid, i1))
+    return pts[keep]
+
+
+def _rdp_simplify_closed(poly: np.ndarray, tol: float) -> np.ndarray:
+    """Simplifies a closed polyline (N, 2) using RDP split at the farthest vertex from poly[0]."""
+    pts = np.asarray(poly, dtype=np.float64)
+    if len(pts) >= 2 and np.allclose(pts[0], pts[-1]):
+        open_pts = pts[:-1]
+    else:
+        open_pts = pts
+    if len(open_pts) <= 3 or tol <= 0.0:
+        return np.vstack([open_pts, open_pts[0]])
+    dists0 = np.hypot(open_pts[:, 0] - open_pts[0, 0], open_pts[:, 1] - open_pts[0, 1])
+    split = int(np.argmax(dists0))
+    if split == 0 or split == len(open_pts) - 1:
+        part = _rdp_simplify_open(np.vstack([open_pts, open_pts[0]]), tol)
+        return part
+    first = _rdp_simplify_open(open_pts[: split + 1], tol)
+    second = _rdp_simplify_open(np.vstack([open_pts[split:], open_pts[0]]), tol)
+    out = np.vstack([first[:-1], second[:-1], first[0]])
+    return out
+
+
+def compile_multi_branch_walls(
+    branches: list[dict],
+    grid_res: float = 0.20,
+    simplify_tol: float = 0.03,
+) -> list[np.ndarray]:
+    """
+    Computes the 2D union of multiple spline-ribbon branches via signed distance field
+    evaluation (`sdf = min_b sdf_b`) and `contourpy` zero-level contour extraction.
+    Returns a list of closed (K, 2) wall polylines (outer perimeter + interior islands).
+    """
+    all_pts = np.vstack([np.asarray(b["waypoints"], dtype=np.float64) for b in branches])
+    max_hw = max(
+        float(max(np.max(np.asarray(b["hw_left"])), np.max(np.asarray(b["hw_right"]))))
+        for b in branches
+    )
+    pad = max_hw + 4.0 * grid_res
+    x_min = np.floor((all_pts[:, 0].min() - pad) / grid_res) * grid_res
+    x_max = np.ceil((all_pts[:, 0].max() + pad) / grid_res) * grid_res
+    y_min = np.floor((all_pts[:, 1].min() - pad) / grid_res) * grid_res
+    y_max = np.ceil((all_pts[:, 1].max() + pad) / grid_res) * grid_res
+
+    xs = np.arange(x_min, x_max + 0.5 * grid_res, grid_res, dtype=np.float64)
+    ys = np.arange(y_min, y_max + 0.5 * grid_res, grid_res, dtype=np.float64)
+    nx, ny = len(xs), len(ys)
+    sdf = np.full((ny, nx), np.inf, dtype=np.float64)
+
+    for b in branches:
+        wp = np.asarray(b["waypoints"], dtype=np.float64)
+        hw_l = np.asarray(b["hw_left"], dtype=np.float64)
+        hw_r = np.asarray(b["hw_right"], dtype=np.float64)
+        if b.get("periodic", True):
+            wp = np.vstack([wp, wp[0]])
+            hw_l = np.append(hw_l, hw_l[0])
+            hw_r = np.append(hw_r, hw_r[0])
+
+        for i in range(len(wp) - 1):
+            p0 = wp[i]
+            p1 = wp[i + 1]
+            dx = float(p1[0] - p0[0])
+            dy = float(p1[1] - p0[1])
+            seg_len_sq = dx * dx + dy * dy
+            if seg_len_sq < 1e-12:
+                continue
+            hl0, hl1 = float(hw_l[i]), float(hw_l[i + 1])
+            hr0, hr1 = float(hw_r[i]), float(hw_r[i + 1])
+            seg_pad = max(hl0, hl1, hr0, hr1) + 3.0 * grid_res
+
+            ix0 = max(0, int(np.floor((min(p0[0], p1[0]) - seg_pad - x_min) / grid_res)))
+            ix1 = min(nx - 1, int(np.ceil((max(p0[0], p1[0]) + seg_pad - x_min) / grid_res)))
+            iy0 = max(0, int(np.floor((min(p0[1], p1[1]) - seg_pad - y_min) / grid_res)))
+            iy1 = min(ny - 1, int(np.ceil((max(p0[1], p1[1]) + seg_pad - y_min) / grid_res)))
+            if ix0 > ix1 or iy0 > iy1:
+                continue
+
+            lx = xs[ix0 : ix1 + 1][None, :]
+            ly = ys[iy0 : iy1 + 1][:, None]
+            rx = lx - p0[0]
+            ry = ly - p0[1]
+            u = np.clip((rx * dx + ry * dy) / seg_len_sq, 0.0, 1.0)
+            cx = rx - u * dx
+            cy = ry - u * dy
+            dist = np.hypot(cx, cy)
+
+            if hl0 == hr0 and hl1 == hr1:
+                hw_eff = (1.0 - u) * hl0 + u * hl1
+            else:
+                # Left normal is (-dy, dx)
+                side = -rx * dy + ry * dx
+                hw_eff = np.where(
+                    side >= 0.0,
+                    (1.0 - u) * hl0 + u * hl1,
+                    (1.0 - u) * hr0 + u * hr1,
+                )
+            sdf_sub = sdf[iy0 : iy1 + 1, ix0 : ix1 + 1]
+            np.minimum(sdf_sub, dist - hw_eff, out=sdf_sub)
+
+    cg = contourpy.contour_generator(x=xs, y=ys, z=sdf)
+    raw_lines = cg.lines(0.0)
+
+    polylines: list[np.ndarray] = []
+    for line in raw_lines:
+        if len(line) < 4:
+            continue
+        closed = line if np.allclose(line[0], line[-1]) else np.vstack([line, line[0]])
+        simp = _rdp_simplify_closed(closed, simplify_tol)
+        if len(simp) >= 4:
+            polylines.append(simp)
+    return polylines
+
+
+def generate_deceptive_fork(n_points: int = 1600, add_obstacles: bool = False) -> dict:
+    """
+    Stage 8 Phase 1 deceptive forked track (simple smooth uniform default):
+    - Uniform 12.0 m path width (hw_left = hw_right = 6.0 m) on both branches.
+    - Four evenly distributed horizontal straights at y = 0, 24, 48, 72 m (12.0 m island gaps).
+    - Uniform corner/hairpin centerline radius R = 12.0 m.
+    - Branch 1 (primary reference spline, periodic): long 3-hairpin switchback loop (~582.8 m).
+    - Branch 2 (non-reference shortcut, open): East vertical connector at x = 156 (~133.7 m fork-to-merge),
+      preserving the exact 12.0 m island gap to both East hairpins' outer walls (x = 138 vs x = 150).
+    """
+    hw = 6.0
+    r = 12.0
+    n_seg = max(40, n_points // 12)
+
+    def _add_line(dst: list, p0, p1, n_s=n_seg, endpoint=False):
+        u = np.linspace(0.0, 1.0, n_s, endpoint=endpoint)
+        dst.append(np.asarray(p0, dtype=np.float64) + np.outer(u, np.asarray(p1, dtype=np.float64) - np.asarray(p0, dtype=np.float64)))
+
+    def _add_arc(dst: list, cx, cy, radius, ang0, ang1, n_s=n_seg):
+        ang = np.linspace(ang0, ang1, n_s, endpoint=False)
+        dst.append(np.column_stack([cx + radius * np.cos(ang), cy + radius * np.sin(ang)]))
+
+    # Branch 1 — Primary loop / reference spline (long 3-hairpin switchback circuit)
+    b1_pts: list = []
+    _add_line(b1_pts, [12.0, 0.0], [120.0, 0.0], n_s=n_seg * 2)              # 1. Bottom straight (East)
+    _add_arc(b1_pts, 120.0, 12.0, r, -0.5 * np.pi, 0.5 * np.pi, n_s=n_seg)   # 2. East hairpin (180 deg left)
+    _add_line(b1_pts, [120.0, 24.0], [36.0, 24.0], n_s=n_seg * 2)            # 3. Lower-infield straight (West)
+    _add_arc(b1_pts, 36.0, 36.0, r, -0.5 * np.pi, -1.5 * np.pi, n_s=n_seg)   # 4. West-infield hairpin (180 deg right)
+    _add_line(b1_pts, [36.0, 48.0], [120.0, 48.0], n_s=n_seg * 2)            # 5. Upper-infield straight (East)
+    _add_arc(b1_pts, 120.0, 60.0, r, -0.5 * np.pi, 0.5 * np.pi, n_s=n_seg)   # 6. Upper-infield East hairpin (180 deg left)
+    _add_line(b1_pts, [120.0, 72.0], [12.0, 72.0], n_s=n_seg * 2)            # 7. Top straight (West)
+    _add_arc(b1_pts, 12.0, 60.0, r, 0.5 * np.pi, np.pi, n_s=n_seg)           # 8. NW 90 deg left turn
+    _add_line(b1_pts, [0.0, 60.0], [0.0, 12.0], n_s=n_seg)                   # 9. West straight (South)
+    _add_arc(b1_pts, 12.0, 12.0, r, np.pi, 1.5 * np.pi, n_s=n_seg)           # 10. SW 90 deg left turn
+    wp1 = np.vstack(b1_pts)
+    hw1_l = np.full(len(wp1), hw, dtype=np.float64)
+    hw1_r = np.full(len(wp1), hw, dtype=np.float64)
+
+    # Branch 2 — East vertical shortcut connector (non-reference, open branch)
+    b2_pts: list = []
+    _add_line(b2_pts, [120.0, 0.0], [144.0, 0.0], n_s=n_seg)                 # 1. Bottom fork extension (East)
+    _add_arc(b2_pts, 144.0, 12.0, r, -0.5 * np.pi, 0.0, n_s=n_seg)           # 2. SE 90 deg left turn
+    _add_line(b2_pts, [156.0, 12.0], [156.0, 60.0], n_s=n_seg)               # 3. Vertical straight (North)
+    _add_arc(b2_pts, 144.0, 60.0, r, 0.0, 0.5 * np.pi, n_s=n_seg)            # 4. NE 90 deg left turn
+    _add_line(b2_pts, [144.0, 72.0], [120.0, 72.0], n_s=n_seg, endpoint=True)  # 5. Top merge extension (West)
+    wp2 = np.vstack(b2_pts)
+    hw2_l = np.full(len(wp2), hw, dtype=np.float64)
+    hw2_r = np.full(len(wp2), hw, dtype=np.float64)
+
+    branches = [
+        {
+            "name": "primary_long",
+            "waypoints": wp1,
+            "hw_left": hw1_l,
+            "hw_right": hw1_r,
+            "periodic": True,
+        },
+        {
+            "name": "east_shortcut",
+            "waypoints": wp2,
+            "hw_left": hw2_l,
+            "hw_right": hw2_r,
+            "periodic": False,
+        },
+    ]
+
+    wall_polylines = compile_multi_branch_walls(branches, grid_res=0.20, simplify_tol=0.03)
+    obstacles = np.zeros((0, 3), dtype=np.float64)
+
+    return {
+        "waypoints": wp1,
+        "periodic": True,
+        "hw_left": hw1_l,
+        "hw_right": hw1_r,
+        "obstacles": obstacles,
+        "start_s": 108.0 / 3.0,  # 1/3 down the 108 m bottom straightaway (x ~ 48, y = 0)
+        "start_lat_offset": 0.0,
+        "branches": branches,
+        "wall_polylines": wall_polylines,
+    }
+
+
 def build_track(cfg: SimConfig) -> dict:
+    if cfg.track_type == "deceptive_fork":
+        return generate_deceptive_fork(add_obstacles=cfg.add_obstacles)
     if cfg.track_type == "wide_circuit":
         return generate_wide_circuit(add_obstacles=cfg.add_obstacles)
     if cfg.track_type == "blind_loop":
@@ -349,8 +576,28 @@ def build_track(cfg: SimConfig) -> dict:
     raise ValueError(f"Unknown track_type: {cfg.track_type!r}")
 
 
+def track_wall_points(track: dict) -> np.ndarray:
+    """Returns stacked (N, 2) wall vertex coordinates across `wall_polylines` or `left`/`right`."""
+    polys = track.get("wall_polylines")
+    if polys:
+        return np.vstack(polys)
+    return np.vstack([track["left"], track["right"]])
+
+
 def build_wall_segments(track: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Builds (P, Q) endpoint arrays for all corridor wall segments (including dead-end caps)."""
+    """Builds (P, Q) endpoint arrays for all corridor wall segments (polylines or left/right ribbons)."""
+    polys = track.get("wall_polylines")
+    if polys:
+        p_list = []
+        q_list = []
+        for poly in polys:
+            arr = np.asarray(poly, dtype=np.float64)
+            if len(arr) >= 2:
+                p_list.append(arr[:-1])
+                q_list.append(arr[1:])
+        if p_list:
+            return np.vstack(p_list), np.vstack(q_list)
+
     left, right = track["left"], track["right"]
     p_list = [left[:-1], right[:-1]]
     q_list = [left[1:], right[1:]]
@@ -491,7 +738,7 @@ class OccupancyGrid:
 
     @classmethod
     def from_track(cls, cfg: SimConfig, track: dict) -> "OccupancyGrid":
-        all_walls = np.vstack([track["left"], track["right"]])
+        all_walls = track_wall_points(track)
         res = cfg.grid_res
         pad = cfg.grid_pad
         x_min = np.floor((all_walls[:, 0].min() - pad) / res) * res

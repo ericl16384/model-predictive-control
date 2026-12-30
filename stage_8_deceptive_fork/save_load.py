@@ -47,6 +47,30 @@ def _decode_opt(arr: np.ndarray) -> np.ndarray | None:
     return None if arr.size == 0 else np.array(arr)
 
 
+def _pack_polylines(polys: list[np.ndarray] | None) -> tuple[np.ndarray, np.ndarray]:
+    """Packs a list of (K_i, 2) polylines into flat (pts, lens) arrays safe for allow_pickle=False."""
+    if not polys:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    arrs = [np.asarray(p, dtype=np.float64) for p in polys if len(p) > 0]
+    if not arrs:
+        return np.empty((0, 2), dtype=np.float64), np.empty(0, dtype=np.int64)
+    lens = np.array([len(a) for a in arrs], dtype=np.int64)
+    return np.vstack(arrs), lens
+
+
+def _unpack_polylines(pts: np.ndarray, lens: np.ndarray) -> list[np.ndarray]:
+    """Unpacks flat (pts, lens) arrays back into a list of (K_i, 2) polylines."""
+    if lens.size == 0 or pts.size == 0:
+        return []
+    out: list[np.ndarray] = []
+    offset = 0
+    for n in lens:
+        k = int(n)
+        out.append(np.array(pts[offset : offset + k], dtype=np.float64))
+        offset += k
+    return out
+
+
 def save_checkpoint(
     filepath: str | Path,
     cfg: SimConfig,
@@ -64,6 +88,9 @@ def save_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(path.name + ".tmp")
 
+    wp_pts, wp_lens = _pack_polylines(track.get("wall_polylines"))
+    bc_pts, bc_lens = _pack_polylines(track.get("branch_centers"))
+
     ws = resume_state.get("mpc_warm_start") or {}
     payload = {
         "cfg_json": np.array(config_to_json(cfg)),
@@ -74,6 +101,10 @@ def save_checkpoint(
         "track_left": track["left"],
         "track_right": track["right"],
         "track_obstacles": _encode_opt(track.get("obstacles")),
+        "track_wall_polylines_pts": wp_pts,
+        "track_wall_polylines_lens": wp_lens,
+        "track_branch_centers_pts": bc_pts,
+        "track_branch_centers_lens": bc_lens,
         # Completed time-series logs
         "states": logs["states"][: n_completed + 1],
         "controls": logs["controls"][:n_completed],
@@ -153,6 +184,14 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "periodic": periodic,
             "obstacles": obstacles if obstacles is not None else np.empty((0, 3), dtype=np.float64),
         }
+        if "track_wall_polylines_pts" in d and "track_wall_polylines_lens" in d:
+            wall_polys = _unpack_polylines(d["track_wall_polylines_pts"], d["track_wall_polylines_lens"])
+            if wall_polys:
+                track["wall_polylines"] = wall_polys
+        if "track_branch_centers_pts" in d and "track_branch_centers_lens" in d:
+            branch_centers = _unpack_polylines(d["track_branch_centers_pts"], d["track_branch_centers_lens"])
+            if branch_centers:
+                track["branch_centers"] = branch_centers
         logs = {
             "states": np.array(d["states"]),
             "controls": np.array(d["controls"]),
@@ -399,7 +438,7 @@ class SimEventLogger:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         action = "RESUMED" if append else "STARTED"
         self._fh.write(
-            f"=== Stage 7 Event Log {action} {ts} | track={cfg.track_type} "
+            f"=== Stage 8 Event Log {action} {ts} | track={cfg.track_type} "
             f"| use_sfcs={cfg.use_sfcs} use_contingency_tail={cfg.use_contingency_tail} "
             f"use_vcap={cfg.use_vcap} bspline_smooth_iters={cfg.bspline_smooth_iters} "
             f"w_wall={cfg.w_wall} add_obstacles={cfg.add_obstacles} "

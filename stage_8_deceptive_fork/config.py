@@ -23,7 +23,7 @@ DEFAULT_CAR_COLORS: tuple[str, ...] = (
 class WorldConfig:
     """Shared environment, track geometry, simulation clock, and grid resolution parameters."""
 
-    # Track selection: "wide_circuit", "blind_loop", "dead_end", "rectangle", "figure8"
+    # Track selection: "wide_circuit", "deceptive_fork", "blind_loop", "dead_end", "rectangle", "figure8"
     track_type: str = "wide_circuit"
     add_obstacles: bool = True                 # Stage 7: expose interior circular obstacles toggle
 

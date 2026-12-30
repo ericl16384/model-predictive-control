@@ -29,6 +29,7 @@ from config import (
 )
 from save_load import LiveSimBuffer, load_checkpoint
 from sim import start_live_simulation, start_multi_live_simulation
+from world import track_wall_points
 from viz_components import (
     FAILSAFE_LABELS,
     KAMM_TRAIL_STEPS,
@@ -128,7 +129,6 @@ def animate_results(
     shades = car_hue_shades(cfg.car_color)
     hue_state = {"enabled": vis_cfg.match_path_color_to_car if match_car_color is None else bool(match_car_color)}
 
-    left_wall, right_wall = track["left"], track["right"]
     a_fric = cfg.mu * cfg.g
     max_steer_deg = np.rad2deg(cfg.max_steer)
     u_bspline_plot = np.linspace(0.0, float(cfg.bspline_n_ctrl - 3), 120)
@@ -137,7 +137,7 @@ def animate_results(
 
     fig = plt.figure(figsize=(14.5, 8.6), layout="constrained")
     fig.canvas.manager.set_window_title(
-        f"Stage 7: Zero-Rebuild MPCC + SFCs + v_cap + Active Perception ({cfg.track_type})"
+        f"Stage 8: Zero-Rebuild MPCC + SFCs + Active Perception ({cfg.track_type})"
     )
     gs = GridSpec(1, 2, width_ratios=[1.65, 1.0], figure=fig)
 
@@ -207,7 +207,7 @@ def animate_results(
         create_split_lines=True,
     )
 
-    all_walls = np.vstack([left_wall, right_wall])
+    all_walls = track_wall_points(track)
     margin = 3.5
     ax_map.set_xlim(all_walls[:, 0].min() - margin, all_walls[:, 0].max() + margin)
     ax_map.set_ylim(all_walls[:, 1].min() - margin, all_walls[:, 1].max() + margin)
@@ -570,7 +570,7 @@ def animate_comparison(
 
     car_colors, shades_list, car_names = resolve_car_identities(cfgs)
 
-    all_walls = np.vstack([pt for tr in tracks for pt in (tr["left"], tr["right"])])
+    all_walls = np.vstack([track_wall_points(tr) for tr in tracks])
     margin = 3.5
     xlim = (float(all_walls[:, 0].min() - margin), float(all_walls[:, 0].max() + margin))
     ylim = (float(all_walls[:, 1].min() - margin), float(all_walls[:, 1].max() + margin))
@@ -583,7 +583,7 @@ def animate_comparison(
     fig_w, fig_h = 15.2, 9.0
     fig = plt.figure(figsize=(fig_w, fig_h))
     fig.canvas.manager.set_window_title(
-        f"Stage 7 Multi-Car Comparison: {' vs '.join(car_names)} ({cfgs[0].track_type})"
+        f"Stage 8 Multi-Car Comparison: {' vs '.join(car_names)} ({cfgs[0].track_type})"
     )
 
     n_hud_rows = 1 + math.ceil(n_cars / 2)
@@ -1260,12 +1260,12 @@ def _print_comparison_summary(results: list[dict]) -> None:
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Stage 7 Live & Resumable Zero-Rebuild MPCC Visualizer")
+    parser = argparse.ArgumentParser(description="Stage 8 Live & Resumable Zero-Rebuild MPCC Visualizer")
     parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
     parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
     parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
     parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
-    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, blind_loop, dead_end, rectangle, figure8")
+    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, deceptive_fork, blind_loop, dead_end, rectangle, figure8")
     parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit")
     parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
     parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")

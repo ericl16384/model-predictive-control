@@ -587,24 +587,36 @@ class MapContextArtists:
         self.wall_label_handle = None
         self.obs_label_handle = None
         if show_outline:
-            lw_line, = ax.plot(
-                track["left"][:, 0], track["left"][:, 1], "-",
-                color="#222222", lw=wall_lw, alpha=0.65, zorder=2,
-                label="True walls" if with_labels else None,
-            )
-            rw_line, = ax.plot(
-                track["right"][:, 0], track["right"][:, 1], "-",
-                color="#222222", lw=wall_lw, alpha=0.65, zorder=2,
-            )
-            self.wall_label_handle = lw_line
-            self.static_walls.extend([lw_line, rw_line])
-            if not periodic:
-                cap_line, = ax.plot(
-                    [track["left"][-1, 0], track["right"][-1, 0]],
-                    [track["left"][-1, 1], track["right"][-1, 1]],
-                    "-", color="#222222", lw=cap_lw, alpha=0.75, zorder=2,
+            wall_polys = track.get("wall_polylines")
+            if wall_polys:
+                for idx, poly in enumerate(wall_polys):
+                    pl_line, = ax.plot(
+                        poly[:, 0], poly[:, 1], "-",
+                        color="#222222", lw=wall_lw, alpha=0.65, zorder=2,
+                        label="True walls" if (with_labels and idx == 0) else None,
+                    )
+                    if idx == 0:
+                        self.wall_label_handle = pl_line
+                    self.static_walls.append(pl_line)
+            else:
+                lw_line, = ax.plot(
+                    track["left"][:, 0], track["left"][:, 1], "-",
+                    color="#222222", lw=wall_lw, alpha=0.65, zorder=2,
+                    label="True walls" if with_labels else None,
                 )
-                self.static_walls.append(cap_line)
+                rw_line, = ax.plot(
+                    track["right"][:, 0], track["right"][:, 1], "-",
+                    color="#222222", lw=wall_lw, alpha=0.65, zorder=2,
+                )
+                self.wall_label_handle = lw_line
+                self.static_walls.extend([lw_line, rw_line])
+                if not periodic:
+                    cap_line, = ax.plot(
+                        [track["left"][-1, 0], track["right"][-1, 0]],
+                        [track["left"][-1, 1], track["right"][-1, 1]],
+                        "-", color="#222222", lw=cap_lw, alpha=0.75, zorder=2,
+                    )
+                    self.static_walls.append(cap_line)
 
             obstacles = track.get("obstacles", None)
             if obstacles is not None and len(obstacles) > 0:
@@ -639,12 +651,19 @@ class MapContextArtists:
         ax.add_collection(self.sfc_polys)
 
         self.center_line = None
+        self.branch_center_lines = []
         if show_spline:
             (self.center_line,) = ax.plot(
                 track["center"][:, 0], track["center"][:, 1], ":",
                 color="#7b2cbf", lw=center_lw, alpha=center_alpha, zorder=center_zorder,
                 label="Track centerline" if with_labels else None,
             )
+            for b_pts in track.get("branch_centers") or []:
+                (b_line,) = ax.plot(
+                    b_pts[:, 0], b_pts[:, 1], "--",
+                    color="#9d4edd", lw=center_lw * 0.9, alpha=center_alpha * 0.85, zorder=center_zorder,
+                )
+                self.branch_center_lines.append(b_line)
 
         (self.vis_grad,) = ax.plot(
             [], [], "-", color="#32cd32", lw=vis_grad_lw, zorder=3.6,
@@ -749,6 +768,7 @@ class MapContextArtists:
             self.sfc_tail_polys,
             self.sfc_polys,
             *([self.center_line] if self.center_line is not None else []),
+            *self.branch_center_lines,
             self.vis_grad,
             self.bspline_line,
             self.proj_link,

@@ -48,6 +48,8 @@ def _unpack_track_spec(spec, cfg: SimConfig) -> dict:
         start_s = spec.get("start_s", None)
         start_lat_offset = float(spec.get("start_lat_offset", -0.8))
         start_pose = spec.get("start_pose", None)
+        branches = spec.get("branches", None)
+        wall_polylines = spec.get("wall_polylines", None)
     else:
         waypoints = np.asarray(spec[0], dtype=np.float64)
         periodic = bool(spec[1])
@@ -57,6 +59,8 @@ def _unpack_track_spec(spec, cfg: SimConfig) -> dict:
         start_s = spec[5] if len(spec) > 5 else None
         start_lat_offset = -0.8
         start_pose = None
+        branches = None
+        wall_polylines = None
 
     if obstacles is None or len(obstacles) == 0:
         obs_arr = np.empty((0, 3), dtype=np.float64)
@@ -72,6 +76,8 @@ def _unpack_track_spec(spec, cfg: SimConfig) -> dict:
         "start_s": start_s,
         "start_lat_offset": start_lat_offset,
         "start_pose": None if start_pose is None else np.asarray(start_pose, dtype=np.float64),
+        "branches": branches,
+        "wall_polylines": wall_polylines,
     }
 
 
@@ -88,9 +94,14 @@ def _build_reference_spline(spec: dict, cfg: SimConfig) -> ReferenceSpline:
 
 
 def _sample_track_from_spline(spline: ReferenceSpline, spec: dict, cfg: SimConfig) -> dict:
-    """Samples centerline, left/right walls, and attaches circular obstacles."""
+    """Samples centerline, left/right walls, and attaches obstacles and multi-branch wall data."""
     track = spline.sample_track(obstacles=spec["obstacles"])
     track["obstacles"] = spec["obstacles"]
+    if spec.get("wall_polylines"):
+        track["wall_polylines"] = [np.asarray(p, dtype=np.float64) for p in spec["wall_polylines"]]
+    branches = spec.get("branches")
+    if branches and len(branches) > 1:
+        track["branch_centers"] = [np.asarray(b["waypoints"], dtype=np.float64) for b in branches[1:]]
     return track
 
 
@@ -700,7 +711,7 @@ def start_live_simulation(
         else "OFF"
     )
     print(
-        f"[Note] Stage 7 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
+        f"[Note] Stage 8 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
         f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | "
@@ -740,7 +751,7 @@ def run_simulation(
         else "OFF"
     )
     print(
-        f"[Note] Stage 7 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
+        f"[Note] Stage 8 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
         f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | gamma={buf.cfg.vis_shift_gamma} | "
