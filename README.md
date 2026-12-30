@@ -69,6 +69,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
    - **Feature Reactivation Checklist (Currently Disabled):**
      - [ ] `use_sfcs` (`False`) — reactivate after grounding `sfc_long_fwd_margin` in kinematics and prioritizing lateral expansion.
      - [ ] `bspline_smooth_iters` (`0`) — reactivate frontier-frozen minimum-curvature spline smoothing.
+      - Verify the spline smoothing is working the correct way.
      - [ ] `w_wall` (`0.0`) — reactivate speed-dependent cubic wall cushion.
      - [ ] `add_obstacles` (`False`) — enable interior circular obstacles to verify SFC avoidance.
 8. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic/pessimistic) with $\beta$ suboptimality-ratio trigger and hysteresis, 2 Hz + validity-interrupt replanning, $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$. *(Revisit unknown-region spline smoothing here.)*
