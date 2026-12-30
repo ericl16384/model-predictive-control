@@ -606,17 +606,17 @@ class MapContextArtists:
                 )
                 self.static_walls.append(cap_line)
 
-        obstacles = track.get("obstacles", None)
-        if obstacles is not None and len(obstacles) > 0:
-            for idx, (ox, oy, orad) in enumerate(obstacles):
-                op = Circle(
-                    (ox, oy), orad, fc="#444444", ec="#111111", lw=obs_lw, alpha=0.85, zorder=2.5,
-                    label="Obstacles" if (with_labels and idx == 0) else None,
-                )
-                ax.add_patch(op)
-                self.static_walls.append(op)
-                if idx == 0:
-                    self.obs_label_handle = op
+            obstacles = track.get("obstacles", None)
+            if obstacles is not None and len(obstacles) > 0:
+                for idx, (ox, oy, orad) in enumerate(obstacles):
+                    op = Circle(
+                        (ox, oy), orad, fc="#444444", ec="#111111", lw=obs_lw, alpha=0.85, zorder=2.5,
+                        label="Obstacles" if (with_labels and idx == 0) else None,
+                    )
+                    ax.add_patch(op)
+                    self.static_walls.append(op)
+                    if idx == 0:
+                        self.obs_label_handle = op
 
         self.sfc_tail_polys = PolyCollection(
             [],

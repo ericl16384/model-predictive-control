@@ -49,7 +49,7 @@ class VisualConfig:
     """Consolidated visualization and telemetry dashboard configuration."""
 
     enable_tiled_view: bool = False            # Deprecated: separate-world tiled comparison view (disabled by default due to render lag)
-    show_track_outline: bool = False           # Draw ground-truth track walls on the map
+    show_track_outline: bool = False           # Draw ground-truth track walls and obstacles on the map
     show_track_spline: bool = False            # Draw ground-truth track centerline spline on the map
     show_footprint_circles: bool = False       # Draw 3-circle collision footprint overlay on the map
     match_path_color_to_car: bool = False      # Match driven trail and MPC horizon hue to car color
