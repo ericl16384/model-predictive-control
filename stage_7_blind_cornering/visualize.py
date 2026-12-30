@@ -167,6 +167,7 @@ def animate_results(
         cfg,
         show_outline=bool(vis_cfg.show_track_outline),
         show_spline=bool(vis_cfg.show_track_spline),
+        show_circles=bool(vis_cfg.show_footprint_circles),
         wall_lw=1.1,
         cap_lw=1.8,
         obs_lw=1.2,
@@ -617,6 +618,7 @@ def animate_comparison(
         cfgs[0],
         show_outline=bool(vis_cfg.show_track_outline),
         show_spline=bool(vis_cfg.show_track_spline),
+        show_circles=bool(vis_cfg.show_footprint_circles),
         wall_lw=1.1,
         cap_lw=1.8,
         obs_lw=1.2,
@@ -696,6 +698,7 @@ def animate_comparison(
                 cfgs[i],
                 show_outline=bool(vis_cfg.show_track_outline),
                 show_spline=bool(vis_cfg.show_track_spline),
+                show_circles=bool(vis_cfg.show_footprint_circles),
                 wall_lw=0.9,
                 cap_lw=1.4,
                 obs_lw=1.0,
@@ -1275,6 +1278,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
     parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")
     parser.add_argument("--show-track-spline", action="store_true", help="Show ground-truth track centerline spline on the map")
+    parser.add_argument("--show-footprint-circles", action="store_true", help="Show 3-circle collision footprint overlay on the map")
     parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")
     parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel (single-car mode)")
     parser.add_argument("--graph-line-width", type=float, default=None, help="Base telemetry graph line width in pt (default from VisualConfig)")
@@ -1292,6 +1296,8 @@ def main() -> None:
         visual.show_track_outline = True
     if args.show_track_spline:
         visual.show_track_spline = True
+    if args.show_footprint_circles:
+        visual.show_footprint_circles = True
     if args.match_car_color:
         visual.match_path_color_to_car = True
     if args.kamm:

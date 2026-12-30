@@ -51,6 +51,7 @@ class VisualConfig:
     enable_tiled_view: bool = False            # Deprecated: separate-world tiled comparison view (disabled by default due to render lag)
     show_track_outline: bool = False           # Draw ground-truth track walls on the map
     show_track_spline: bool = False            # Draw ground-truth track centerline spline on the map
+    show_footprint_circles: bool = False       # Draw 3-circle collision footprint overlay on the map
     match_path_color_to_car: bool = False      # Match driven trail and MPC horizon hue to car color
     show_kamm_circle: bool = False             # Show Kamm's circle panel (single-car mode)
     graph_line_width: float = 1.5              # [pt] primary/focused telemetry graph line width; other graph lines scale proportionally

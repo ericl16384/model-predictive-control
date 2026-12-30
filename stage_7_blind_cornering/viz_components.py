@@ -231,17 +231,16 @@ def read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: in
 
 
 def car_hue_shades(hex_color: str) -> dict[str, str]:
-    """Derives hue-matched shades differing in value/luminance for trail, body, horizon, and tail."""
+    """Derives car-matched colors: trail, body, and horizon share the exact car color; tail and tint differ."""
     r, g, b = to_rgb(hex_color)
     h, s, v = colorsys.rgb_to_hsv(r, g, b)
-    trail = to_hex(colorsys.hsv_to_rgb(h, min(max(s, 0.65), 1.0), min(max(v * 0.62, 0.25), 0.55)))
-    horizon = to_hex(colorsys.hsv_to_rgb(h, min(s, 0.85), max(min(v * 1.28, 1.0), 0.90)))
+    body = to_hex((r, g, b))
     tail = to_hex(colorsys.hsv_to_rgb(h, max(s * 0.45, 0.28), min(max(v * 1.15, 0.82), 0.98)))
     tint = to_hex(colorsys.hsv_to_rgb(h, min(s * 0.28, 0.26), 0.97))
     return {
-        "trail": trail,
-        "body": to_hex((r, g, b)),
-        "horizon": horizon,
+        "trail": body,
+        "body": body,
+        "horizon": body,
         "tail": tail,
         "tint": tint,
     }
@@ -559,6 +558,7 @@ class MapContextArtists:
         *,
         show_outline: bool,
         show_spline: bool,
+        show_circles: bool = False,
         wall_lw: float = 1.1,
         cap_lw: float = 1.8,
         obs_lw: float = 1.2,
@@ -663,13 +663,14 @@ class MapContextArtists:
         )
 
         self.circle_patches = []
-        for idx, (cx, cy) in enumerate(get_car_circles(*init_pose, cfg)):
-            cp = Circle(
-                (cx, cy), cfg.circle_radius, fc="none", ec="#17becf", lw=circle_lw, ls="--", zorder=7.0,
-                label="3-circle footprint" if (with_labels and idx == 0) else None,
-            )
-            ax.add_patch(cp)
-            self.circle_patches.append(cp)
+        if show_circles:
+            for idx, (cx, cy) in enumerate(get_car_circles(*init_pose, cfg)):
+                cp = Circle(
+                    (cx, cy), cfg.circle_radius, fc="none", ec="#17becf", lw=circle_lw, ls="--", zorder=7.0,
+                    label="3-circle footprint" if (with_labels and idx == 0) else None,
+                )
+                ax.add_patch(cp)
+                self.circle_patches.append(cp)
 
     def update_overlays(
         self,
