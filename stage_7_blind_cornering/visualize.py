@@ -413,7 +413,7 @@ def animate_results(
 
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
-    TimelineScrubber(fig, (ax_v, ax_a, ax_delta, ax_prof), play, _resolve_scrub_frame)
+    scrubber = TimelineScrubber(fig, (ax_v, ax_a, ax_delta, ax_prof), play, _resolve_scrub_frame)
 
     def init():
         return all_artists_tuple

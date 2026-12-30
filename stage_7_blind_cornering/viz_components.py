@@ -499,6 +499,7 @@ class TimelineScrubber:
         self._resolve_frame = resolve_frame_fn
         self._throttle_s = throttle_s
         self._state = {"active": False, "was_paused": False, "last_draw_t": 0.0}
+        fig._timeline_scrubber = self
         fig.canvas.mpl_connect("button_press_event", self.on_mouse_press)
         fig.canvas.mpl_connect("motion_notify_event", self.on_mouse_move)
         fig.canvas.mpl_connect("button_release_event", self.on_mouse_release)
