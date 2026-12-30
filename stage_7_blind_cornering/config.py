@@ -109,7 +109,7 @@ class CarConfig:
     bspline_smooth_omega: float = 0.45         # [-] under-relaxation factor for biharmonic update
 
     # Stage 7: Per-Knot Safe Flight Corridors (Polygon Decomp or Oriented Rectangles)
-    use_sfcs: bool = False                     # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
+    use_sfcs: bool = True                      # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
     sfc_expansion_mode: str = "polygon_decomp" # "polygon_decomp" (spline-indexed tangent clipping), "three_phase", or "alternating"
     sfc_station_ds: float = 5.0                # [m] arc-length spacing between spline-indexed SFC station segments
     sfc_poly_long_pad: float = 8.0             # [m] longitudinal bbox pad ahead/behind each station segment before clipping
