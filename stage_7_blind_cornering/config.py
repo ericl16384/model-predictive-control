@@ -2,7 +2,7 @@
 Configuration parameters for Stage 7 Zero-Rebuild Algebraic B-Spline MPCC,
 Oriented-Rectangle SFCs, Multi-Knot Kamm-Aware v_cap(theta), Delayed-Shift
 Active Perception, Conservative LiDAR Wedge Rasterization, and Multi-Car
-Side-by-Side Benchmarking (`WorldConfig` + `CarConfig` + `SimConfig` facade).
+Side-by-Side Benchmarking (`WorldConfig` + `CarConfig` + `VisualConfig` + `SimConfig` facade).
 """
 
 from dataclasses import asdict, dataclass, fields, replace
@@ -43,20 +43,26 @@ class WorldConfig:
     grid_res: float = 0.25                     # [m/cell]
     grid_pad: float = 4.0                      # [m] padding around track bounding box
 
-    # Visualization options
+
+@dataclass
+class VisualConfig:
+    """Consolidated visualization and telemetry dashboard configuration."""
+
     enable_tiled_view: bool = False            # Deprecated: separate-world tiled comparison view (disabled by default due to render lag)
     show_track_outline: bool = False           # Draw ground-truth track walls on the map
     show_track_spline: bool = False            # Draw ground-truth track centerline spline on the map
+    match_path_color_to_car: bool = False      # Match driven trail and MPC horizon hue to car color
+    show_kamm_circle: bool = False             # Show Kamm's circle panel (single-car mode)
+    graph_line_width: float = 1.5              # [pt] primary/focused telemetry graph line width; other graph lines scale proportionally
 
 
 @dataclass
 class CarConfig:
     """Per-car vehicle physics, sensor, perception, planner/SFC, MPCC, and logging parameters."""
 
-    # Identity & visualization
+    # Identity
     car_name: str = "Car 1"
     car_color: str = "#1f77b4"
-    match_path_color_to_car: bool = False
 
     # Vehicle & physics parameters
     wheelbase: float = 2.5                     # [m]
@@ -165,14 +171,20 @@ class CarConfig:
 
 
 @dataclass
-class SimConfig(CarConfig, WorldConfig):
-    """Unified compatibility facade combining `WorldConfig` and `CarConfig`."""
+class SimConfig(CarConfig, WorldConfig, VisualConfig):
+    """Unified compatibility facade combining `WorldConfig`, `CarConfig`, and `VisualConfig`."""
 
     @classmethod
-    def from_parts(cls, world: WorldConfig, car: CarConfig) -> "SimConfig":
+    def from_parts(
+        cls,
+        world: WorldConfig,
+        car: CarConfig,
+        visual: VisualConfig | None = None,
+    ) -> "SimConfig":
         merged = {}
         merged.update(asdict(world))
         merged.update(asdict(car))
+        merged.update(asdict(visual if visual is not None else VisualConfig()))
         return cls(**merged)
 
     def world_config(self) -> WorldConfig:
@@ -180,6 +192,9 @@ class SimConfig(CarConfig, WorldConfig):
 
     def car_config(self) -> CarConfig:
         return CarConfig(**{f.name: getattr(self, f.name) for f in fields(CarConfig)})
+
+    def visual_config(self) -> VisualConfig:
+        return VisualConfig(**{f.name: getattr(self, f.name) for f in fields(VisualConfig)})
 
     @property
     def effective_corridor_half_width(self) -> float:

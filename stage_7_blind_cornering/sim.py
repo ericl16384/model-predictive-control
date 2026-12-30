@@ -16,7 +16,7 @@ import time
 import traceback
 import numpy as np
 
-from config import CarConfig, DEFAULT_CAR_COLORS, SimConfig, WorldConfig
+from config import CarConfig, DEFAULT_CAR_COLORS, SimConfig, VisualConfig, WorldConfig
 from dataclasses import replace
 from mpc import KinematicMPCC, ReferenceSpline, build_rk4_integrator
 from save_load import LiveSimBuffer, SimEventLogger, default_event_log_path, load_checkpoint
@@ -769,6 +769,7 @@ def start_multi_live_simulation(
     world: WorldConfig,
     cars: list[CarConfig],
     *,
+    visual: VisualConfig | None = None,
     save_prefix: str | Path | None = "sim_compare",
     save_every: int = 10,
     event_log_prefix: str | Path | None = None,
@@ -798,7 +799,7 @@ def start_multi_live_simulation(
             slug = f"{base_slug}_{idx + 1}"
         used_slugs.add(slug)
 
-        cfg = SimConfig.from_parts(world, car_eff)
+        cfg = SimConfig.from_parts(world, car_eff, visual)
         car_save_path = Path(f"{save_prefix}_{slug}.npz") if save_prefix is not None else None
         if event_log_prefix is not None:
             car_log_path = Path(f"{event_log_prefix}_{slug}_events.log")
@@ -824,6 +825,7 @@ def run_multi_simulation(
     world: WorldConfig,
     cars: list[CarConfig],
     *,
+    visual: VisualConfig | None = None,
     save_prefix: str | Path | None = None,
     save_every: int = 10,
     event_log_prefix: str | Path | None = None,
@@ -832,6 +834,7 @@ def run_multi_simulation(
     bufs, threads = start_multi_live_simulation(
         world,
         cars,
+        visual=visual,
         save_prefix=save_prefix,
         save_every=save_every,
         event_log_prefix=event_log_prefix,

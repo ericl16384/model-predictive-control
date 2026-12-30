@@ -27,6 +27,7 @@ from config import (
     CarConfig,
     DEFAULT_CAR_COLORS,
     SimConfig,
+    VisualConfig,
     WorldConfig,
     make_comparison_cars,
     parse_car_spec,
@@ -304,11 +305,15 @@ def _stacked_bar_verts(ts: np.ndarray, y0: np.ndarray, y1: np.ndarray, width: fl
 
 def animate_results(
     source: dict | LiveSimBuffer,
-    show_kamm_circle: bool = False,
+    show_kamm_circle: bool | None = None,
     match_car_color: bool | None = None,
+    visual: VisualConfig | None = None,
 ) -> None:
     is_live = isinstance(source, LiveSimBuffer)
     cfg: SimConfig = source.cfg if is_live else source["cfg"]
+    vis_cfg = visual if visual is not None else cfg.visual_config()
+    show_kamm = vis_cfg.show_kamm_circle if show_kamm_circle is None else bool(show_kamm_circle)
+    lw_scale = max(0.1, float(vis_cfg.graph_line_width))
     track = source.track if is_live else source["track"]
     periodic = source.periodic if is_live else source["periodic"]
     track_len = source.track_length if is_live else source["track_length"]
@@ -316,7 +321,7 @@ def animate_results(
     t_all = source.time if is_live else source["time"]
     init_pose = source.states[0, :3] if is_live else source["states"][0, :3]
     shades = car_hue_shades(cfg.car_color)
-    hue_state = {"enabled": cfg.match_path_color_to_car if match_car_color is None else bool(match_car_color)}
+    hue_state = {"enabled": vis_cfg.match_path_color_to_car if match_car_color is None else bool(match_car_color)}
 
     center, left_wall, right_wall = track["center"], track["left"], track["right"]
     obstacles = track.get("obstacles", None)
@@ -335,7 +340,7 @@ def animate_results(
     )
     gs = GridSpec(1, 2, width_ratios=[1.65, 1.0], figure=fig)
 
-    if show_kamm_circle:
+    if show_kamm:
         gs_left = gs[0, 0].subgridspec(3, 1, height_ratios=[0.11, 1.0, 0.72])
         ax_hud = fig.add_subplot(gs_left[0])
         ax_map = fig.add_subplot(gs_left[1])
@@ -364,7 +369,7 @@ def animate_results(
     left_wall_line = None
     right_wall_line = None
     cap_wall_line = None
-    if cfg.show_track_outline:
+    if vis_cfg.show_track_outline:
         (left_wall_line,) = ax_map.plot(
             left_wall[:, 0], left_wall[:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls"
         )
@@ -413,7 +418,7 @@ def animate_results(
         [], [], "-o", color="#1f77b4", lw=1.0, ms=2.0, mew=0, zorder=4.0, label="Driven"
     )
     spline_rest_line = None
-    if cfg.show_track_spline:
+    if vis_cfg.show_track_spline:
         (spline_rest_line,) = ax_map.plot(
             center[:, 0], center[:, 1], ":", color="#7b2cbf", lw=1.1, alpha=0.38, zorder=4.4, label="Track centerline"
         )
@@ -460,7 +465,7 @@ def animate_results(
     ax_map.set_xlim(all_walls[:, 0].min() - margin, all_walls[:, 0].max() + margin)
     ax_map.set_ylim(all_walls[:, 1].min() - margin, all_walls[:, 1].max() + margin)
     ax_map.set_aspect("equal", adjustable="box")
-    if show_kamm_circle:
+    if show_kamm:
         ax_map.set_anchor("N")
     ax_map.grid(True, alpha=0.25)
     ax_map.set_xlabel("x [m]")
@@ -474,11 +479,11 @@ def animate_results(
 
     # 1. Velocity + Stage 7 v_cap(theta_0)
     ax_v = fig.add_subplot(gs_right[0])
-    (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=0.75, label="v")
-    (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=0.6, label="v_theta")
-    (vcap_line,) = ax_v.plot([], [], color="#b22222", ls="-.", lw=0.65, label="v_cap(0)")
-    ax_v.axhline(cfg.max_speed, color="red", ls=":", lw=0.5)
-    cursor_v = ax_v.axvline(0, color="red", lw=0.6)
+    (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=0.75 * lw_scale, label="v")
+    (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=0.6 * lw_scale, label="v_theta")
+    (vcap_line,) = ax_v.plot([], [], color="#b22222", ls="-.", lw=0.65 * lw_scale, label="v_cap(0)")
+    ax_v.axhline(cfg.max_speed, color="red", ls=":", lw=0.5 * lw_scale)
+    cursor_v = ax_v.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_v.set_xlim(0.0, t_end)
     ax_v.set_ylim(-0.5, cfg.max_speed * 1.10)
     ax_v.set_ylabel("Vel [m/s]")
@@ -488,13 +493,13 @@ def animate_results(
 
     # 2. Acceleration (color-coded to match MPC horizon)
     ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
-    (a_other_line,) = ax_a.plot([], [], color="#ff7f0e", lw=0.8, zorder=3.0, label="a: other")
-    (a_accel_line,) = ax_a.plot([], [], color="#ffd700", lw=0.8, zorder=3.1, label="a: fric+accel")
-    (a_brake_line,) = ax_a.plot([], [], color="#d62728", lw=0.8, zorder=3.2, label="a: fric+brake")
-    (power_line,) = ax_a.plot([], [], color="purple", ls="--", lw=0.5, zorder=2.5, label="power limit")
-    ax_a.axhline(0.0, color="gray", ls=":", lw=0.5, zorder=1.5)
-    ax_a.axhline(cfg.max_brake, color="red", ls=":", lw=0.5, zorder=1.5)
-    cursor_a = ax_a.axvline(0, color="red", lw=0.6, zorder=5.0)
+    (a_other_line,) = ax_a.plot([], [], color="#ff7f0e", lw=0.8 * lw_scale, zorder=3.0, label="a: other")
+    (a_accel_line,) = ax_a.plot([], [], color="#ffd700", lw=0.8 * lw_scale, zorder=3.1, label="a: fric+accel")
+    (a_brake_line,) = ax_a.plot([], [], color="#d62728", lw=0.8 * lw_scale, zorder=3.2, label="a: fric+brake")
+    (power_line,) = ax_a.plot([], [], color="purple", ls="--", lw=0.5 * lw_scale, zorder=2.5, label="power limit")
+    ax_a.axhline(0.0, color="gray", ls=":", lw=0.5 * lw_scale, zorder=1.5)
+    ax_a.axhline(cfg.max_brake, color="red", ls=":", lw=0.5 * lw_scale, zorder=1.5)
+    cursor_a = ax_a.axvline(0, color="red", lw=0.6 * lw_scale, zorder=5.0)
     ax_a.set_ylim(cfg.max_brake * 1.15, cfg.max_accel * 1.15)
     ax_a.set_ylabel("Accel [m/s²]")
     ax_a.tick_params(labelbottom=False)
@@ -503,11 +508,11 @@ def animate_results(
 
     # 3. Steering
     ax_delta = fig.add_subplot(gs_right[2], sharex=ax_v)
-    (steer_line,) = ax_delta.plot([], [], color="#2ca02c", lw=0.75, label="delta")
-    ax_delta.axhline(0.0, color="gray", ls=":", lw=0.5)
-    ax_delta.axhline(max_steer_deg, color="red", ls=":", lw=0.5)
-    ax_delta.axhline(-max_steer_deg, color="red", ls=":", lw=0.5)
-    cursor_delta = ax_delta.axvline(0, color="red", lw=0.6)
+    (steer_line,) = ax_delta.plot([], [], color="#2ca02c", lw=0.75 * lw_scale, label="delta")
+    ax_delta.axhline(0.0, color="gray", ls=":", lw=0.5 * lw_scale)
+    ax_delta.axhline(max_steer_deg, color="red", ls=":", lw=0.5 * lw_scale)
+    ax_delta.axhline(-max_steer_deg, color="red", ls=":", lw=0.5 * lw_scale)
+    cursor_delta = ax_delta.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_delta.set_ylim(-max_steer_deg * 1.15, max_steer_deg * 1.15)
     ax_delta.set_ylabel("Steer [deg]")
     ax_delta.tick_params(labelbottom=False)
@@ -525,8 +530,8 @@ def animate_results(
     for poly in (bar_solve, bar_lidar, bar_grid, bar_planner, bar_other):
         ax_prof.add_collection(poly)
 
-    dt_cap_line = ax_prof.axhline(dt_ms, color="red", ls=":", lw=1.2, zorder=4.0, label=f"dt ({dt_ms:.0f} ms)")
-    cursor_prof = ax_prof.axvline(0, color="red", lw=1.0, zorder=5.0)
+    dt_cap_line = ax_prof.axhline(dt_ms, color="red", ls=":", lw=0.6 * lw_scale, zorder=4.0, label=f"dt ({dt_ms:.0f} ms)")
+    cursor_prof = ax_prof.axvline(0, color="red", lw=0.6 * lw_scale, zorder=5.0)
     ax_prof.set_ylim(0.0, dt_ms * 1.15)
     ax_prof.set_ylabel("Compute [ms]")
     ax_prof.set_xlabel("Time [s]")
@@ -538,7 +543,7 @@ def animate_results(
     gg_all_line = None
     gg_trail = None
     gg_dot = None
-    if show_kamm_circle and ax_gg is not None:
+    if show_kamm and ax_gg is not None:
         fric_circle = Circle((0, 0), a_fric, fill=False, ec="red", ls="--", lw=1.8, label=f"mu*g = {a_fric:.1f}")
         ax_gg.add_patch(fric_circle)
         (gg_all_line,) = ax_gg.plot([], [], color="lightgray", lw=0.8, alpha=0.7)
@@ -594,7 +599,7 @@ def animate_results(
         steer_line, cursor_delta,
         bar_solve, bar_lidar, bar_grid, bar_planner, bar_other, dt_cap_line, cursor_prof, prof_legend,
     ]
-    if show_kamm_circle:
+    if show_kamm:
         all_artists.extend([gg_all_line, gg_trail, gg_dot])
     all_artists_tuple = tuple(all_artists)
 
@@ -984,6 +989,7 @@ def animate_comparison(
     match_car_color: bool = True,
     show_kamm_circle: bool = False,
     enable_tiled_view: bool | None = None,
+    visual: VisualConfig | None = None,
 ) -> FuncAnimation:
     """
     Side-by-side multi-car comparison dashboard:
@@ -1000,8 +1006,10 @@ def animate_comparison(
     n_cars = len(sources)
     is_live_list = [isinstance(s, LiveSimBuffer) for s in sources]
     cfgs: list[SimConfig] = [s.cfg if lv else s["cfg"] for s, lv in zip(sources, is_live_list)]
+    vis_cfg = visual if visual is not None else cfgs[0].visual_config()
+    lw_scale = max(0.1, float(vis_cfg.graph_line_width))
     tiled_enabled = (
-        bool(getattr(cfgs[0], "enable_tiled_view", False))
+        bool(vis_cfg.enable_tiled_view)
         if enable_tiled_view is None
         else bool(enable_tiled_view)
     )
@@ -1090,8 +1098,8 @@ def animate_comparison(
     )
     ov_static_walls = []
     base_tr = tracks[0]
-    show_outline_ov = bool(getattr(cfgs[0], "show_track_outline", False))
-    show_spline_ov = bool(getattr(cfgs[0], "show_track_spline", False))
+    show_outline_ov = bool(vis_cfg.show_track_outline)
+    show_spline_ov = bool(vis_cfg.show_track_spline)
     if show_outline_ov:
         (ov_lw,) = ax_map_overlay.plot(base_tr["left"][:, 0], base_tr["left"][:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls")
         (ov_rw,) = ax_map_overlay.plot(base_tr["right"][:, 0], base_tr["right"][:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2)
@@ -1186,7 +1194,7 @@ def animate_comparison(
                 interpolation="nearest", zorder=1,
             )
             t_statics = []
-            if bool(getattr(cfgs[i], "show_track_outline", False)):
+            if bool(vis_cfg.show_track_outline):
                 (t_lw,) = ax_t.plot(tr["left"][:, 0], tr["left"][:, 1], "-", color="#222222", lw=0.9, alpha=0.65, zorder=2)
                 (t_rw,) = ax_t.plot(tr["right"][:, 0], tr["right"][:, 1], "-", color="#222222", lw=0.9, alpha=0.65, zorder=2)
                 t_statics.extend([t_lw, t_rw])
@@ -1215,7 +1223,7 @@ def animate_comparison(
             )
             ax_t.add_collection(t_sfc)
             t_center = None
-            if bool(getattr(cfgs[i], "show_track_spline", False)):
+            if bool(vis_cfg.show_track_spline):
                 (t_center,) = ax_t.plot(tr["center"][:, 0], tr["center"][:, 1], ":", color="#7b2cbf", lw=0.9, alpha=0.35, zorder=3.4)
             (t_vis_grad,) = ax_t.plot([], [], "-", color="#32cd32", lw=1.2, zorder=3.6)
             (t_trail,) = ax_t.plot([], [], "-o", color=sh["trail"], lw=1.0, ms=1.6, mew=0, zorder=4.0)
@@ -1334,10 +1342,10 @@ def animate_comparison(
     dt_ms_ref = cfgs[0].dt * 1000.0
 
     ax_v = fig.add_subplot(gs_right[1])
-    v_lines = [ax_v.plot([], [], color=car_colors[i], lw=0.7)[0] for i in range(n_cars)]
-    (vt_focus_line,) = ax_v.plot([], [], color="#555555", ls="--", lw=0.5, alpha=0.8, label="v_theta (focus)")
-    ax_v.axhline(max_speed_all, color="red", ls=":", lw=0.5)
-    cursor_v = ax_v.axvline(0, color="red", lw=0.6)
+    v_lines = [ax_v.plot([], [], color=car_colors[i], lw=0.7 * lw_scale)[0] for i in range(n_cars)]
+    (vt_focus_line,) = ax_v.plot([], [], color="#555555", ls="--", lw=0.5 * lw_scale, alpha=0.8, label="v_theta (focus)")
+    ax_v.axhline(max_speed_all, color="red", ls=":", lw=0.5 * lw_scale)
+    cursor_v = ax_v.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_v.set_xlim(0.0, max_t_end)
     ax_v.set_ylim(-0.5, max_speed_all * 1.10)
     ax_v.set_ylabel("Vel [m/s]")
@@ -1346,11 +1354,11 @@ def animate_comparison(
     ax_v.legend(loc="lower right", fontsize=6.8)
 
     ax_a = fig.add_subplot(gs_right[2], sharex=ax_v)
-    a_lines = [ax_a.plot([], [], color=car_colors[i], lw=0.7)[0] for i in range(n_cars)]
-    (power_focus_line,) = ax_a.plot([], [], color="purple", ls="--", lw=0.45, alpha=0.8, label="power (focus)")
-    ax_a.axhline(0.0, color="gray", ls=":", lw=0.5)
-    ax_a.axhline(min_brake_all, color="red", ls=":", lw=0.5)
-    cursor_a = ax_a.axvline(0, color="red", lw=0.6)
+    a_lines = [ax_a.plot([], [], color=car_colors[i], lw=0.7 * lw_scale)[0] for i in range(n_cars)]
+    (power_focus_line,) = ax_a.plot([], [], color="purple", ls="--", lw=0.45 * lw_scale, alpha=0.8, label="power (focus)")
+    ax_a.axhline(0.0, color="gray", ls=":", lw=0.5 * lw_scale)
+    ax_a.axhline(min_brake_all, color="red", ls=":", lw=0.5 * lw_scale)
+    cursor_a = ax_a.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_a.set_ylim(min_brake_all * 1.15, max_accel_all * 1.15)
     ax_a.set_ylabel("Accel [m/s²]")
     ax_a.tick_params(labelbottom=False)
@@ -1358,11 +1366,11 @@ def animate_comparison(
     ax_a.legend(loc="lower right", fontsize=6.6)
 
     ax_delta = fig.add_subplot(gs_right[3], sharex=ax_v)
-    steer_lines = [ax_delta.plot([], [], color=car_colors[i], lw=0.7)[0] for i in range(n_cars)]
-    ax_delta.axhline(0.0, color="gray", ls=":", lw=0.5)
-    ax_delta.axhline(max_steer_deg_all, color="red", ls=":", lw=0.5)
-    ax_delta.axhline(-max_steer_deg_all, color="red", ls=":", lw=0.5)
-    cursor_delta = ax_delta.axvline(0, color="red", lw=0.6)
+    steer_lines = [ax_delta.plot([], [], color=car_colors[i], lw=0.7 * lw_scale)[0] for i in range(n_cars)]
+    ax_delta.axhline(0.0, color="gray", ls=":", lw=0.5 * lw_scale)
+    ax_delta.axhline(max_steer_deg_all, color="red", ls=":", lw=0.5 * lw_scale)
+    ax_delta.axhline(-max_steer_deg_all, color="red", ls=":", lw=0.5 * lw_scale)
+    cursor_delta = ax_delta.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_delta.set_ylim(-max_steer_deg_all * 1.15, max_steer_deg_all * 1.15)
     ax_delta.set_ylabel("Steer [deg]")
     ax_delta.tick_params(labelbottom=False)
@@ -1370,11 +1378,11 @@ def animate_comparison(
 
     ax_prof = fig.add_subplot(gs_right[4], sharex=ax_v)
     solve_lines = [
-        ax_prof.plot([], [], color=car_colors[i], lw=0.7, zorder=3.0)[0]
+        ax_prof.plot([], [], color=car_colors[i], lw=0.7 * lw_scale, zorder=3.0)[0]
         for i in range(n_cars)
     ]
-    dt_cap_line = ax_prof.axhline(dt_ms_ref, color="red", ls=":", lw=0.6, zorder=4.0, label=f"dt ({dt_ms_ref:.0f} ms)")
-    cursor_prof = ax_prof.axvline(0, color="red", lw=0.6, zorder=5.0)
+    dt_cap_line = ax_prof.axhline(dt_ms_ref, color="red", ls=":", lw=0.6 * lw_scale, zorder=4.0, label=f"dt ({dt_ms_ref:.0f} ms)")
+    cursor_prof = ax_prof.axvline(0, color="red", lw=0.6 * lw_scale, zorder=5.0)
     ax_prof.set_ylim(0.0, dt_ms_ref * 1.15)
     ax_prof.set_ylabel("Compute [ms]")
     ax_prof.set_xlabel("Time [s]")
@@ -1673,7 +1681,7 @@ def animate_comparison(
             for i in range(n_cars):
                 nr = readys[i]
                 is_foc = i == foc
-                lw = 1.0 if is_foc else 0.55
+                lw = (1.0 if is_foc else 0.55) * lw_scale
                 alpha = 1.0 if is_foc else 0.72
                 if nr > 0:
                     ts = t_alls[i][:nr]
@@ -2018,6 +2026,10 @@ def animate_comparison(
         "ax_a": ax_a,
         "ax_delta": ax_delta,
         "ax_prof": ax_prof,
+        "v_lines": v_lines,
+        "a_lines": a_lines,
+        "steer_lines": steer_lines,
+        "solve_lines": solve_lines,
         "tile_bundle": tile_bundle,
         "tiled_enabled": tiled_enabled,
     }
@@ -2078,23 +2090,34 @@ if __name__ == "__main__":
     parser.add_argument("--show-track-spline", action="store_true", help="Show ground-truth track centerline spline on the map")
     parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")
     parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel (single-car mode)")
+    parser.add_argument("--graph-line-width", type=float, default=None, help="Base telemetry graph line width in pt (default from VisualConfig)")
     args = parser.parse_args()
+
+    visual = VisualConfig()
+    if args.enable_tiled_view:
+        visual.enable_tiled_view = True
+    if args.show_track_outline:
+        visual.show_track_outline = True
+    if args.show_track_spline:
+        visual.show_track_spline = True
+    if args.match_car_color:
+        visual.match_path_color_to_car = True
+    if args.kamm:
+        visual.show_kamm_circle = True
+    if args.graph_line_width is not None:
+        visual.graph_line_width = args.graph_line_width
 
     if args.compare:
         if len(args.compare) < 2:
             parser.error("--compare requires at least 2 .npz checkpoint paths.")
         comp_sources = [_checkpoint_to_source_dict(load_checkpoint(p)) for p in args.compare]
-        for src in comp_sources:
-            if args.show_track_outline:
-                src["cfg"].show_track_outline = True
-            if args.show_track_spline:
-                src["cfg"].show_track_spline = True
         animate_comparison(
             comp_sources,
             view_mode=args.view_mode,
-            match_car_color=True if not args.view_mode == "tiled" else args.match_car_color,
-            show_kamm_circle=args.kamm,
-            enable_tiled_view=args.enable_tiled_view,
+            match_car_color=True if not args.view_mode == "tiled" else visual.match_path_color_to_car,
+            show_kamm_circle=visual.show_kamm_circle,
+            enable_tiled_view=visual.enable_tiled_view,
+            visual=visual,
         )
         _print_comparison_summary(comp_sources)
     elif args.compare_preset or args.car:
@@ -2105,18 +2128,10 @@ if __name__ == "__main__":
             world.add_obstacles = True
         if args.duration is not None:
             world.sim_duration = args.duration
-        if args.enable_tiled_view:
-            world.enable_tiled_view = True
-        if args.show_track_outline:
-            world.show_track_outline = True
-        if args.show_track_spline:
-            world.show_track_spline = True
 
         base_car = CarConfig()
         if args.no_event_log:
             base_car.enable_event_log = False
-        if args.match_car_color:
-            base_car.match_path_color_to_car = True
 
         if args.compare_preset:
             cars = make_comparison_cars(args.compare_preset, base_car=base_car)
@@ -2129,6 +2144,7 @@ if __name__ == "__main__":
         bufs, workers = start_multi_live_simulation(
             world,
             cars,
+            visual=visual,
             save_prefix=save_prefix,
             save_every=args.save_every,
             event_log_prefix=args.event_log,
@@ -2137,9 +2153,10 @@ if __name__ == "__main__":
             animate_comparison(
                 bufs,
                 view_mode=args.view_mode,
-                match_car_color=True if args.view_mode == "overlay" else args.match_car_color,
-                show_kamm_circle=args.kamm,
-                enable_tiled_view=args.enable_tiled_view,
+                match_car_color=True if args.view_mode == "overlay" else visual.match_path_color_to_car,
+                show_kamm_circle=visual.show_kamm_circle,
+                enable_tiled_view=visual.enable_tiled_view,
+                visual=visual,
             )
         except KeyboardInterrupt:
             print("\nInterrupted by user; saving checkpoints...")
@@ -2155,14 +2172,9 @@ if __name__ == "__main__":
             cfg.track_type = args.track
         if args.obstacles:
             cfg.add_obstacles = True
-        if args.show_track_outline:
-            cfg.show_track_outline = True
-        if args.show_track_spline:
-            cfg.show_track_spline = True
         if args.no_event_log:
             cfg.enable_event_log = False
-        if args.match_car_color:
-            cfg.match_path_color_to_car = True
+        cfg = SimConfig.from_parts(cfg.world_config(), cfg.car_config(), visual)
 
         save_path = None if args.no_save else (args.save or args.load or "sim_save.npz")
         buf, worker = start_live_simulation(
@@ -2178,8 +2190,9 @@ if __name__ == "__main__":
         try:
             animate_results(
                 buf,
-                show_kamm_circle=args.kamm,
+                show_kamm_circle=visual.show_kamm_circle,
                 match_car_color=True if args.match_car_color else None,
+                visual=visual,
             )
         except KeyboardInterrupt:
             print("\nInterrupted by user; saving checkpoint...")
