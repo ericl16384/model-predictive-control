@@ -1,6 +1,6 @@
 # Agent Instructions
 
-## Communication
+## Communication and Decision Making
 - Do not present a quiz, instead let the user respond as free response.
 
 ## TODO Tracking
