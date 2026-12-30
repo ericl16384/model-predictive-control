@@ -21,3 +21,11 @@
   $$|\delta| \le \min\!\left(\delta_{\max},\; \arctan\!\left(\frac{\mu g L}{v^2}\right)\right)$$
 - Grey out the invalid regions above the maximum and below the minimum safe steering angle curves so it is immediately clear when the vehicle approaches the friction-limited steering envelope.
 
+
+
+
+---
+
+---
+
+Move the sim save and log files to a dedicated repo folder
