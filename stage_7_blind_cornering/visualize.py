@@ -17,7 +17,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import PolyCollection
-from matplotlib.colors import to_hex, to_rgb
+from matplotlib.colors import same_color, to_hex, to_rgb
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Polygon, Rectangle
 from matplotlib.gridspec import GridSpec
@@ -37,6 +37,76 @@ from sim import get_car_circles, start_live_simulation, start_multi_live_simulat
 from world import OccupancyGrid, eval_uniform_cubic_bspline_2d
 
 FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "FAILSAFE_BRAKE"}
+
+
+class _SafeTextBox(TextBox):
+    """TextBox with resize-safe event handling, clear active styling, and Enter-to-commit."""
+
+    def __init__(
+        self,
+        ax,
+        label,
+        initial: str = "",
+        *,
+        color: str = "#ffffff",
+        hovercolor: str = "#eef2f6",
+        activecolor: str = "#d6e0ec",
+        active_edgecolor: str = "#2b6cb0",
+        idle_edgecolor: str = "#888888",
+        label_pad: float = 0.01,
+        textalignment: str = "left",
+    ):
+        super().__init__(
+            ax,
+            label,
+            initial=initial,
+            color=color,
+            hovercolor=hovercolor,
+            label_pad=label_pad,
+            textalignment=textalignment,
+        )
+        self.activecolor = activecolor
+        self.active_edgecolor = active_edgecolor
+        self.idle_edgecolor = idle_edgecolor
+        self._apply_box_style(active=False)
+
+    def _apply_box_style(self, active: bool, hovered: bool = False) -> None:
+        fc = self.activecolor if active else (self.hovercolor if hovered else self.color)
+        self.ax.set_facecolor(fc)
+        ec = self.active_edgecolor if active else self.idle_edgecolor
+        lw = 1.8 if active else 0.8
+        for spine in self.ax.spines.values():
+            spine.set_edgecolor(ec)
+            spine.set_linewidth(lw)
+
+    def _resize(self, event) -> None:
+        # Deliberately omit @_call_with_reparented_event: ResizeEvent has no 'inaxes' attribute.
+        if self.capturekeystrokes:
+            self.stop_typing()
+
+    def begin_typing(self) -> None:
+        super().begin_typing()
+        self._apply_box_style(active=True)
+
+    def stop_typing(self) -> None:
+        self._apply_box_style(active=False)
+        super().stop_typing()
+
+    def _motion(self, event) -> None:
+        if self.ignore(event) or self.capturekeystrokes:
+            return
+        hovered = bool(self.ax.contains(event)[0])
+        c = self.hovercolor if hovered else self.color
+        if not same_color(c, self.ax.get_facecolor()):
+            self.ax.set_facecolor(c)
+            if self.drawon:
+                self.ax.get_figure(root=True).canvas.draw()
+
+    def _keypress(self, event) -> None:
+        if not self.ignore(event) and self.capturekeystrokes and event.key in ("enter", "return"):
+            self.stop_typing()
+            return
+        super()._keypress(event)
 
 
 def car_hue_shades(hex_color: str) -> dict[str, str]:
@@ -718,7 +788,17 @@ def animate_results(
     def init():
         return all_artists_tuple
 
+    in_update = {"flag": False}
+    reblitting = {"flag": False}
+
     def update(_tick: int):
+        in_update["flag"] = True
+        try:
+            return _update_inner(_tick)
+        finally:
+            in_update["flag"] = False
+
+    def _update_inner(_tick: int):
         if interrupted["flag"]:
             plt.close(fig)
             return all_artists_tuple
@@ -963,6 +1043,20 @@ def animate_results(
         fig, update, init_func=init, frames=itertools.count(),
         interval=int(cfg.dt * 1000), blit=True, cache_frame_data=False,
     )
+
+    def _on_canvas_draw(_event):
+        if hasattr(anim, "_blit_cache"):
+            anim._blit_cache.clear()
+        if in_update["flag"] or reblitting["flag"]:
+            return
+        reblitting["flag"] = True
+        try:
+            artists = anim._drawn_artists if getattr(anim, "_drawn_artists", None) else all_artists_tuple
+            anim._blit_draw(artists)
+        finally:
+            reblitting["flag"] = False
+
+    fig.canvas.mpl_connect("draw_event", _on_canvas_draw)
 
     prev_sigint = None
     try:
@@ -1309,7 +1403,14 @@ def animate_comparison(
         focus_btn_hatches.append(hatch_rect)
 
     ax_trail_box = fig.add_subplot(gs_btns[1 + n_cars])
-    trail_box = TextBox(ax_trail_box, "", initial="", color="#ffffff", hovercolor="#f8f9fa")
+    trail_box = _SafeTextBox(
+        ax_trail_box,
+        "",
+        initial="",
+        color="#ffffff",
+        hovercolor="#eef2f6",
+        activecolor="#d6e0ec",
+    )
     trail_box.text_disp.set_fontsize(7.8)
     trail_ghost = ax_trail_box.text(
         0.06, 0.5, "Trail: all (∞)", transform=ax_trail_box.transAxes,
@@ -1505,7 +1606,10 @@ def animate_comparison(
         play["hue_mode"] = not play["hue_mode"]
         apply_view_state(redraw=True)
 
-    def on_trail_change(text: str):
+    def on_trail_text_change(text: str):
+        trail_ghost.set_visible(len(text.strip()) == 0)
+
+    def on_trail_submit(text: str):
         stripped = text.strip()
         trail_ghost.set_visible(len(stripped) == 0)
         if not stripped:
@@ -1522,8 +1626,8 @@ def animate_comparison(
         mode_btn.on_clicked(toggle_mode)
     for i, btn in enumerate(focus_btns):
         btn.on_clicked(lambda _ev, idx=i: set_focus(idx, redraw=True))
-    trail_box.on_text_change(on_trail_change)
-    trail_box.on_submit(on_trail_change)
+    trail_box.on_text_change(on_trail_text_change)
+    trail_box.on_submit(on_trail_submit)
 
     def request_stop_all():
         for s, lv in zip(sources, is_live_list):
@@ -1628,23 +1732,26 @@ def animate_comparison(
         play["grid_frames"][car_idx] = target_frame
         return True
 
-    def _compute_vis_grad_segments(data: dict, frame_i: int) -> tuple[np.ndarray, np.ndarray, float]:
-        gvs_hist = data["g_vis"][: frame_i + 1]
+    def _compute_vis_grad_segments(
+        data: dict, frame_i: int, start_i: int = 0
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        gvs_hist = data["g_vis"][start_i : frame_i + 1]
         gv_norms = np.hypot(gvs_hist[:, 0], gvs_hist[:, 1])
-        gv_norm = float(gv_norms[frame_i])
-        valid_gv = np.nonzero(gv_norms > 1e-3)[0]
-        if valid_gv.size == 0:
+        gv_norm = float(gv_norms[-1])
+        valid_rel = np.nonzero(gv_norms > 1e-3)[0]
+        if valid_rel.size == 0:
             return np.empty(0), np.empty(0), gv_norm
-        n_v = valid_gv.size
-        scales = np.minimum(6.0, 0.8 * gv_norms[valid_gv]) / gv_norms[valid_gv]
-        vx0 = data["states"][valid_gv, 0]
-        vy0 = data["states"][valid_gv, 1]
+        valid_abs = valid_rel + start_i
+        n_v = valid_rel.size
+        scales = np.minimum(6.0, 0.8 * gv_norms[valid_rel]) / gv_norms[valid_rel]
+        vx0 = data["states"][valid_abs, 0]
+        vy0 = data["states"][valid_abs, 1]
         vxs = np.full(3 * n_v, np.nan, dtype=np.float64)
         vys = np.full(3 * n_v, np.nan, dtype=np.float64)
         vxs[0::3] = vx0
-        vxs[1::3] = vx0 + gvs_hist[valid_gv, 0] * scales
+        vxs[1::3] = vx0 + gvs_hist[valid_rel, 0] * scales
         vys[0::3] = vy0
-        vys[1::3] = vy0 + gvs_hist[valid_gv, 1] * scales
+        vys[1::3] = vy0 + gvs_hist[valid_rel, 1] * scales
         return vxs, vys, gv_norm
 
     def _active_artists():
@@ -1658,7 +1765,17 @@ def animate_comparison(
     def init():
         return _active_artists()
 
+    in_update = {"flag": False}
+    reblitting = {"flag": False}
+
     def update(_tick: int):
+        in_update["flag"] = True
+        try:
+            return _update_inner(_tick)
+        finally:
+            in_update["flag"] = False
+
+    def _update_inner(_tick: int):
         if interrupted["flag"]:
             plt.close(fig)
             return _active_artists()
@@ -1724,7 +1841,7 @@ def animate_comparison(
         if unready_flags != play["btn_unready"]:
             apply_button_unready_styles(unready_flags)
             play["btn_unready"] = list(unready_flags)
-            fig.canvas.draw_idle()
+            fig.canvas.draw()
 
         if play["mode"] == "overlay":
             if foc_ready > 0:
@@ -1758,7 +1875,7 @@ def animate_comparison(
                 else:
                     ov_bspline_line.set_data([], [])
 
-                vxs, vys, _ = _compute_vis_grad_segments(df, frame_view)
+                vxs, vys, _ = _compute_vis_grad_segments(df, frame_view, start_i=t_start)
                 ov_vis_grad.set_data(vxs, vys)
 
                 hit_mask = df["lidar_hits"][frame_view]
@@ -1891,7 +2008,7 @@ def animate_comparison(
                 else:
                     tb["bspline"].set_data([], [])
 
-                vxs, vys, _ = _compute_vis_grad_segments(d, frame_view)
+                vxs, vys, _ = _compute_vis_grad_segments(d, frame_view, start_i=t_start)
                 tb["vis_grad"].set_data(vxs, vys)
 
                 hit_mask = d["lidar_hits"][frame_view]
@@ -2000,12 +2117,29 @@ def animate_comparison(
         fig, update, init_func=init, frames=itertools.count(),
         interval=int(cfgs[0].dt * 1000), blit=True, cache_frame_data=False,
     )
+
+    def _on_canvas_draw(_event):
+        if hasattr(anim, "_blit_cache"):
+            anim._blit_cache.clear()
+        if in_update["flag"] or reblitting["flag"]:
+            return
+        reblitting["flag"] = True
+        try:
+            artists = anim._drawn_artists if getattr(anim, "_drawn_artists", None) else _active_artists()
+            anim._blit_draw(artists)
+        finally:
+            reblitting["flag"] = False
+
+    fig.canvas.mpl_connect("draw_event", _on_canvas_draw)
+
     fig._compare_ctrl = {
         "set_mode": set_mode,
         "set_focus": set_focus,
         "toggle_mode": toggle_mode,
         "toggle_hue": toggle_hue,
-        "on_trail_change": on_trail_change,
+        "on_trail_text_change": on_trail_text_change,
+        "on_trail_submit": on_trail_submit,
+        "on_trail_change": on_trail_submit,
         "on_mouse_press": on_mouse_press,
         "on_mouse_move": on_mouse_move,
         "on_mouse_release": on_mouse_release,
@@ -2019,6 +2153,7 @@ def animate_comparison(
         "trail_ghost": trail_ghost,
         "ov_car_patches": ov_car_patches,
         "ov_trails": ov_trails,
+        "ov_vis_grad": ov_vis_grad,
         "ov_static_walls": ov_static_walls,
         "ov_center_line": ov_center_line,
         "ax_car_legend": ax_car_legend,
@@ -2032,6 +2167,7 @@ def animate_comparison(
         "solve_lines": solve_lines,
         "tile_bundle": tile_bundle,
         "tiled_enabled": tiled_enabled,
+        "anim": anim,
     }
 
     prev_sigint = None
