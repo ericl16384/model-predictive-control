@@ -90,7 +90,6 @@ class CarConfig:
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
 
     # Stage 4/7: Anti-ICS, Safe Speed Envelope & Failsafe parameters
-    vis_range: float = 100.0                   # [m] nominal sensor range reference
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
     a_lat_safe_ratio: float = 0.7              # [-] conservative cornering friction fraction for v_cap
@@ -196,10 +195,6 @@ class SimConfig(CarConfig, WorldConfig, VisualConfig):
 
     def visual_config(self) -> VisualConfig:
         return VisualConfig(**{f.name: getattr(self, f.name) for f in fields(VisualConfig)})
-
-    @property
-    def effective_corridor_half_width(self) -> float:
-        return self.corridor_half_width - self.circle_radius - self.wall_hard_pad
 
     @property
     def front_reach(self) -> float:
