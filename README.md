@@ -67,11 +67,9 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 6. **Wide Circuit, Asymmetric Splines, World Abstraction & Profiling *(Done)*:** Consolidated world/track/obstacle generation into `world.py`, asymmetric `hw_left`/`hw_right` splines, `wide_circuit` (~15 m width, 130 m straight with 1/3-down start, narrow spot, hairpin, optional circular obstacles), 4-panel telemetry with color-coded MPC/accel limits and stacked compute-time profiler.
 7. **Zero-Rebuild MPCC, Coarse Contingency Braking Tail, SFCs & Active Perception *(In Progress — Contingency Tail, Polygon SFCs, Event Log & Multi-Car Benchmarking Implemented)*:** Geometric LiDAR wedge rasterization, native parametric `ca.bspline` (`opti.parameter(2, M)`, `M = 75`), embedded coarse contingency braking tail (`use_contingency_tail = True`, 10 knots at `0.6 s`), spline-indexed convex polygon SFCs via iterative tangent half-space clipping (`sfc_expansion_mode = "polygon_decomp"`, `K_max = 8`, deduplicated horizon + fainter contingency-tail visualization; legacy `"three_phase"` and `"alternating"` rectangle modes retained), deceleration-seeded `FAILSAFE_BRAKE` SFC fallback, terminal heading alignment bound (`e_psi_term_max`; hardcoded `e_c_term_max` removed), physics-coupled delayed-shift active perception, immediate-flush simulation event text log (`SimEventLogger` with exact IPOPT diagnostics), `WorldConfig`/`CarConfig` split with two-mode multi-car benchmarking (`--compare-preset`, `--car`, `--compare`), and `FAILSAFE_BRAKE` / historical `g_vis` dashboard overlays.
    - **Feature Reactivation Checklist (Currently Disabled):**
-     - [ ] `use_sfcs` (`False`) — reactivate after grounding `sfc_long_fwd_margin` in kinematics and prioritizing lateral expansion.
-     - [ ] `bspline_smooth_iters` (`0`) — reactivate frontier-frozen minimum-curvature spline smoothing.
-      - Verify the spline smoothing is working the correct way.
-     - [ ] `w_wall` (`0.0`) — reactivate speed-dependent cubic wall cushion.
-     - [ ] `add_obstacles` (`False`) — enable interior circular obstacles to verify SFC avoidance.
+     - [x] `use_sfcs` (`False`) — reactivate after grounding `sfc_long_fwd_margin` in kinematics and prioritizing lateral expansion.
+     - [x] `w_wall` (`0.0`) — reactivate speed-dependent cubic wall cushion.
+     - [x] `add_obstacles` (`False`) — enable interior circular obstacles to verify SFC avoidance.
 8. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic/pessimistic) with $\beta$ suboptimality-ratio trigger and hysteresis, 2 Hz + validity-interrupt replanning, $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$. *(Revisit unknown-region spline smoothing here.)*
 9. **Forked Track-Maze, Planner Viz & Deferred Stress Tests:** Forked track-maze with promising dead ends, `matplotlib` rendering of D\* path + SFCs + $v_{\text{cap}}$, plus deferred Stage 4 failsafe ladder and exact-penalty horizon-scaling tests.
 10. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, tight recovery maneuvers.
@@ -92,6 +90,8 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
   - apply smoothing the reference spline (but only in regions that are already known to the car)
   - reactivate obstacles, but don't render the obstacles (let LiDAR do that for us)
     - Currently the obstacles are visable by default, this is a known bug.
+- [ ] `bspline_smooth_iters` (`0`) — reactivate frontier-frozen minimum-curvature spline smoothing. Verify the spline smoothing is working the correct way.
+- Make parser allowed choices depend on centralized lists in the config. For example, in `parser.add_argument("--compare-preset", choices=` choices should depend on the actual presets defined in `config.py`'s `make_comparison_cars()`.
 - Investigate: why does the braking part of the spline prefer to curve inwards instead of staying straight? Maybe it needs a tiebreaker to incentivize path along the spline just a little? But that seems like a bad solution. Is it actually limiting itself by curving in, or is it a more optimal solution than I am imagining?
 - Investigate: now that the racing horizon has been extended to include a braking horizon, for a given MPC solution how do we know if the car's racing speed is limited by the car's kinematics or by the length of the racing horizon or by the length of the braking horizon? How can we approach this mathematically, and how can we determine what is the limiting factor by analyzing the solutions?
 - Investigate: Increase visualization render speed.

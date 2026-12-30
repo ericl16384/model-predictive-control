@@ -149,7 +149,7 @@ class CarConfig:
     w_c: float = 0.01                          # contouring error weight; tiny tie-breaker (corridor-driven)
     w_l: float = 50.0                          # lag error weight (keep >> w_c to lock theta)
     w_prog: float = 10.0                       # progress reward weight (-w_prog * v_theta)
-    w_wall: float = 0.0                        # normalized speed-dependent cubic SFC cushion weight (0 disables; keep d_0/tau_lat > 0 to avoid /0)
+    w_wall: float = 40.0                       # normalized speed-dependent cubic SFC cushion weight (0 disables; keep d_0/tau_lat > 0 to avoid /0)
     w_psi: float = 0.0                         # small heading alignment weight
     w_a: float = 0.05                          # longitudinal acceleration weight
     w_delta_dot: float = 2.0                   # steering rate weight
@@ -303,6 +303,10 @@ def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list
         "tail": [
             ("Tail On", {"use_contingency_tail": True, "use_vcap": False}),
             ("v_cap On", {"use_contingency_tail": False, "use_vcap": True}),
+        ],
+        "cubic_cushion": [
+            ("Enabled Cubic Cushion", {"w_wall": 40.0}),
+            ("Disabled Cubic Cushion", {"w_wall": 0.0}),
         ],
     }
     if preset not in presets:
