@@ -1721,7 +1721,7 @@ if __name__ == "__main__":
     parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
     parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "smooth", "wall", "vis", "tail"], default=None, help="Run a live multi-car A/B comparison preset")
+    parser.add_argument("--compare-preset", choices=["sfc", "sfc_algo", "smooth", "wall", "vis", "tail"], default=None, help="Run a live multi-car A/B comparison preset")
     parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
     parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
     parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")

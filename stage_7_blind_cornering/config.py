@@ -99,6 +99,9 @@ class CarConfig:
 
     # Stage 7: Per-Knot Safe Flight Corridors (Oriented Rectangles, K_max = 4)
     use_sfcs: bool = False                     # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
+    sfc_expansion_mode: str = "three_phase"    # "three_phase" (core -> lateral -> remaining long) or "alternating"
+    sfc_core_fwd_pad: float = 1.0              # [m] extra forward buffer beyond front_reach + 0.5*res in Phase 1
+    sfc_core_back_pad: float = 0.5             # [m] extra backward buffer beyond back_reach + 0.5*res in Phase 1
     sfc_k_max: int = 4                         # [-] fixed half-space count per knot (padded)
     sfc_max_lat: float = 12.0                  # [m] max lateral expansion per side from seed
     sfc_long_fwd_margin: float = 20.0          # [m] extra buffer beyond footprint + cushion + 1-tick travel
@@ -181,6 +184,11 @@ class SimConfig(CarConfig, WorldConfig):
         return max(self.circle_offsets) + self.circle_radius + self.wall_hard_pad
 
     @property
+    def back_reach(self) -> float:
+        """Distance from rear axle to the rearmost padded 3-circle boundary."""
+        return max(0.0, self.circle_radius + self.wall_hard_pad - min(self.circle_offsets))
+
+    @property
     def t_delay(self) -> float:
         return self.max_failsafe_steps * self.dt
 
@@ -252,6 +260,10 @@ def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list
         "sfc": [
             ("No SFC", {"use_sfcs": False}),
             ("With SFC", {"use_sfcs": True}),
+        ],
+        "sfc_algo": [
+            ("Old SFC", {"use_sfcs": True, "sfc_expansion_mode": "alternating"}),
+            ("New SFC (3-phase)", {"use_sfcs": True, "sfc_expansion_mode": "three_phase"}),
         ],
         "smooth": [
             ("Smooth=0", {"bspline_smooth_iters": 0}),
