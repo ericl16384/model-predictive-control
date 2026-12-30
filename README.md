@@ -88,6 +88,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 
 ## TODO
 - Next up:
+  - **Priority — Finish Stage 7 ASAP:** Wrap up Stage 7 quickly so we can move on and dedicate whole stages to improvements for good documentation.
   - apply smoothing the reference spline (but only in regions that are already known to the car)
   - reactivate obstacles, but don't render the obstacles (let LiDAR do that for us)
     - Currently the obstacles are visable by default, this is a known bug.
@@ -102,4 +103,6 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 - **Stage 7 — Initial Solver Step SFC Seeding:** Decide how SFC seeds should be placed on the initial solver step when no prior path has been generated yet.
 - **Stage 7 — Feature Reactivation Checklist:** Once the SFC fixes land, reactivate and verify each disabled toggle listed under Stage 7 above (`use_sfcs`, `bspline_smooth_iters`, `w_wall`, `add_obstacles`).
 - **Stage 7 — Lap-Closure `FAILSAFE_BRAKE` Non-Convergence Investigation (Post-SFC):** Event logging is now implemented; after reactivating SFCs (`use_sfcs = True`), investigate the non-convergence / `FAILSAFE_BRAKE` event right before closing the mapped loop (`x ≈ 15–27 m`), checking for hard-constraint conflicts or non-convexity around the unmapped gap.
+- **Unified Racing + Braking Line & Non-Uniform Timesteps Comparison:** Compare a unified racing + braking line with the current configuration. See if we can also do it with fewer solver timesteps, and try keeping the `0.2 s` initial spacing for a few points before switching to longer spacing for upcoming points.
+- **Track Update for D\* Lite / Reverse Mode:** Update the track so there is an optimistically faster path that turns out to be longer. That way with D\* there will be exploration on lap 2 as well, and when the car is allowed to go into reverse, it will back up / turn around to terminate exploration of the first path because the second path is so promising.
 - Implement testcases suite so that we know when features break down. Visuals, user input to visuals, as well as traditional algorithm verification testcases. Also, investigate: are the simulations deterministic? Is the IPOPT solver deterministic?
