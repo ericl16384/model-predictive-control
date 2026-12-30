@@ -16,7 +16,8 @@ import time
 import traceback
 import numpy as np
 
-from config import SimConfig
+from config import CarConfig, DEFAULT_CAR_COLORS, SimConfig, WorldConfig
+from dataclasses import replace
 from mpc import KinematicMPCC, ReferenceSpline, build_rk4_integrator
 from save_load import LiveSimBuffer, SimEventLogger, default_event_log_path, load_checkpoint
 from world import (
@@ -672,7 +673,7 @@ def start_live_simulation(
         else "OFF"
     )
     print(
-        f"[Note] Stage 7 | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
+        f"[Note] Stage 7 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
         f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | "
@@ -712,7 +713,7 @@ def run_simulation(
         else "OFF"
     )
     print(
-        f"[Note] Stage 7 | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
+        f"[Note] Stage 7 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
         f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | gamma={buf.cfg.vis_shift_gamma} | "
@@ -727,6 +728,90 @@ def run_simulation(
         with buf.lock:
             buf.done = True
     return buf.to_dict()
+
+
+def _slugify_name(name: str, fallback: str) -> str:
+    chars = [ch.lower() if ch.isalnum() else "_" for ch in name]
+    slug = "".join(chars).strip("_")
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    return slug or fallback
+
+
+def start_multi_live_simulation(
+    world: WorldConfig,
+    cars: list[CarConfig],
+    *,
+    save_prefix: str | Path | None = "sim_compare",
+    save_every: int = 10,
+    event_log_prefix: str | Path | None = None,
+) -> tuple[list[LiveSimBuffer], list[threading.Thread]]:
+    """Starts multiple independent car configs side-by-side in the same world definition."""
+    if not cars:
+        raise ValueError("cars list must be non-empty.")
+
+    bufs: list[LiveSimBuffer] = []
+    threads: list[threading.Thread] = []
+    used_colors: set[str] = set()
+    used_slugs: set[str] = set()
+
+    for idx, car in enumerate(cars):
+        color = car.car_color
+        if color.lower() in used_colors:
+            for cand in DEFAULT_CAR_COLORS:
+                if cand.lower() not in used_colors:
+                    color = cand
+                    break
+        used_colors.add(color.lower())
+        car_eff = replace(car, car_color=color) if color != car.car_color else car
+
+        base_slug = _slugify_name(car_eff.car_name, f"car_{idx + 1}")
+        slug = base_slug
+        if slug in used_slugs:
+            slug = f"{base_slug}_{idx + 1}"
+        used_slugs.add(slug)
+
+        cfg = SimConfig.from_parts(world, car_eff)
+        car_save_path = Path(f"{save_prefix}_{slug}.npz") if save_prefix is not None else None
+        if event_log_prefix is not None:
+            car_log_path = Path(f"{event_log_prefix}_{slug}_events.log")
+        elif car_save_path is None:
+            car_log_path = Path(f"sim_events_{slug}.log")
+        else:
+            car_log_path = None
+
+        buf, worker = start_live_simulation(
+            cfg=cfg,
+            save_path=car_save_path,
+            save_every=save_every,
+            event_log_path=car_log_path,
+        )
+        bufs.append(buf)
+        if worker is not None:
+            threads.append(worker)
+
+    return bufs, threads
+
+
+def run_multi_simulation(
+    world: WorldConfig,
+    cars: list[CarConfig],
+    *,
+    save_prefix: str | Path | None = None,
+    save_every: int = 10,
+    event_log_prefix: str | Path | None = None,
+) -> list[dict]:
+    """Runs multiple car configs synchronously in parallel threads and returns their results dicts."""
+    bufs, threads = start_multi_live_simulation(
+        world,
+        cars,
+        save_prefix=save_prefix,
+        save_every=save_every,
+        event_log_prefix=event_log_prefix,
+    )
+    for t in threads:
+        t.join()
+    return [b.to_dict() for b in bufs]
 
 
 if __name__ == "__main__":

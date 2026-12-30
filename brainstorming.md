@@ -11,15 +11,6 @@
 
 ---
 
-## Multi-Car Side-by-Side Benchmarking & Config Split
-- **Separate World vs. Car Configs:** Split the unified `SimConfig` into a simulation/world config and a car config so multiple car configurations/controllers can be instantiated and compared side-by-side in the same world.
-- **Per-Car Hue Matching (Optional Visualization Mode):**
-  - Give each car a distinct color defined in the new car config.
-  - Add a config option to match both the driven path and the predicted MPC horizon solutions to the car's color.
-  - Match **hue** while varying **value (luminance)** so the path behind (driven trail) and the path ahead (MPC horizon) remain visually distinct. *(Note: keep this as an optional toggle so it does not overwrite the default Red/Yellow/Orange friction/accel horizon color-coding.)*
-
----
-
 ## "Braking Spline" for Anti-ICS Verification
 - Explore using a dedicated **"braking spline"** to verify that a given MPC solution does not enter an Inevitable Collision State (ICS), as an alternative to Stage 7's centerline-curvature `v_cap(theta)` envelope.
 

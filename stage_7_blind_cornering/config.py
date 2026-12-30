@@ -1,18 +1,57 @@
 """
 Configuration parameters for Stage 7 Zero-Rebuild Algebraic B-Spline MPCC,
 Oriented-Rectangle SFCs, Multi-Knot Kamm-Aware v_cap(theta), Delayed-Shift
-Active Perception, and Conservative LiDAR Wedge Rasterization.
+Active Perception, Conservative LiDAR Wedge Rasterization, and Multi-Car
+Side-by-Side Benchmarking (`WorldConfig` + `CarConfig` + `SimConfig` facade).
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields, replace
 import numpy as np
 
 
+DEFAULT_CAR_COLORS: tuple[str, ...] = (
+    "#1f77b4",
+    "#e67e22",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#17becf",
+)
+
+
 @dataclass
-class SimConfig:
+class WorldConfig:
+    """Shared environment, track geometry, simulation clock, and grid resolution parameters."""
+
     # Track selection: "wide_circuit", "blind_loop", "dead_end", "rectangle", "figure8"
     track_type: str = "wide_circuit"
     add_obstacles: bool = False                # Stage 7: expose interior circular obstacles toggle
+
+    # Simulation clock
+    dt: float = 0.2                            # [s]
+    sim_duration: float = 120.0                # [s]
+
+    # Reference path & corridor parameters
+    fig8_a: float = 12.0                       # [m]
+    fig8_b: float = 6.0                        # [m]
+    rect_a: float = 40.0                       # [m]
+    rect_b: float = 10.0                       # [m]
+    rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
+    corridor_half_width: float = 2.5           # [m] default scalar half-width for uniform tracks
+
+    # Occupancy grid spatial parameters
+    grid_res: float = 0.25                     # [m/cell]
+    grid_pad: float = 4.0                      # [m] padding around track bounding box
+
+
+@dataclass
+class CarConfig:
+    """Per-car vehicle physics, sensor, perception, planner/SFC, MPCC, and logging parameters."""
+
+    # Identity & visualization
+    car_name: str = "Car 1"
+    car_color: str = "#1f77b4"
+    match_path_color_to_car: bool = False
 
     # Vehicle & physics parameters
     wheelbase: float = 2.5                     # [m]
@@ -26,18 +65,8 @@ class SimConfig:
     max_speed: float = 30.0                    # [m/s]
     min_speed: float = 0.0                     # [m/s]
 
-    # MPC parameters
-    dt: float = 0.2                            # [s]
+    # MPC horizon
     horizon: int = 20                          # [steps]
-    sim_duration: float = 120.0                # [s]
-
-    # Reference path & corridor parameters
-    fig8_a: float = 12.0                       # [m]
-    fig8_b: float = 6.0                        # [m]
-    rect_a: float = 40.0                       # [m]
-    rect_b: float = 10.0                       # [m]
-    rect_corner_radius: float = 4.0            # [m] (>= R_min = L / tan(max_steer) ~ 3.57 m)
-    corridor_half_width: float = 2.5           # [m] default scalar half-width for uniform tracks
 
     # 3-circle footprint enclosing 3.2 m x 1.6 m body (x in [-0.4, 2.8] from rear axle)
     circle_offsets: tuple[float, ...] = (0.1333, 1.2, 2.2667)  # [m] along chassis centerline
@@ -93,8 +122,6 @@ class SimConfig:
     lidar_wedge_pad_cells: float = 1.0         # [cells] radial pad subtracted from wedge endpoints
 
     # Stage 5: Raw (uninflated) log-odds occupancy grid parameters (static world, clamped)
-    grid_res: float = 0.25                     # [m/cell]
-    grid_pad: float = 4.0                      # [m] padding around track bounding box
     log_odds_occ: float = 0.85                 # [log-odds] hit update (p ~ 0.70)
     log_odds_free: float = -0.40               # [log-odds] free-traversal update (p ~ 0.40)
     log_odds_min: float = -5.0                 # [log-odds] lower clamp (prevents overflow)
@@ -125,6 +152,24 @@ class SimConfig:
     enable_event_log: bool = True              # write notable simulation events to a text log file
     event_log_slow_tick_ms: float = 1500.0     # [ms] threshold for logging SLOW_TICK events
     event_log_slack_thresh: float = 1e-3       # threshold for logging EMERGENCY_BRAKE_ICS slack activations
+
+
+@dataclass
+class SimConfig(CarConfig, WorldConfig):
+    """Unified compatibility facade combining `WorldConfig` and `CarConfig`."""
+
+    @classmethod
+    def from_parts(cls, world: WorldConfig, car: CarConfig) -> "SimConfig":
+        merged = {}
+        merged.update(asdict(world))
+        merged.update(asdict(car))
+        return cls(**merged)
+
+    def world_config(self) -> WorldConfig:
+        return WorldConfig(**{f.name: getattr(self, f.name) for f in fields(WorldConfig)})
+
+    def car_config(self) -> CarConfig:
+        return CarConfig(**{f.name: getattr(self, f.name) for f in fields(CarConfig)})
 
     @property
     def effective_corridor_half_width(self) -> float:
@@ -198,3 +243,79 @@ class SimConfig:
     @property
     def w_term_align_lin(self) -> float:
         return self.term_align_slack_margin * self.total_horizon_knots * self.w_prog * self.max_speed
+
+
+def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list[CarConfig]:
+    """Builds a pair of `CarConfig` instances for common A/B comparison presets."""
+    base = CarConfig() if base_car is None else base_car
+    presets: dict[str, list[tuple[str, dict]]] = {
+        "sfc": [
+            ("No SFC", {"use_sfcs": False}),
+            ("With SFC", {"use_sfcs": True}),
+        ],
+        "smooth": [
+            ("Smooth=0", {"bspline_smooth_iters": 0}),
+            ("Smooth=8", {"bspline_smooth_iters": 8}),
+        ],
+        "wall": [
+            ("w_wall=0", {"w_wall": 0.0}),
+            ("w_wall=5", {"w_wall": 5.0}),
+        ],
+        "vis": [
+            ("Vis=0.0", {"vis_shift_gamma": 0.0}),
+            ("Vis=0.5", {"vis_shift_gamma": 0.5}),
+        ],
+        "tail": [
+            ("Tail On", {"use_contingency_tail": True, "use_vcap": False}),
+            ("v_cap On", {"use_contingency_tail": False, "use_vcap": True}),
+        ],
+    }
+    if preset not in presets:
+        valid = ", ".join(sorted(presets))
+        raise ValueError(f"Unknown comparison preset '{preset}'. Choose from: {valid}")
+    out = []
+    for idx, (label, overrides) in enumerate(presets[preset]):
+        color = DEFAULT_CAR_COLORS[idx % len(DEFAULT_CAR_COLORS)]
+        out.append(replace(base, car_name=label, car_color=color, **overrides))
+    return out
+
+
+def _coerce_field_value(raw: str, default_val):
+    if isinstance(default_val, bool):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"Expected boolean value, got '{raw}'")
+    if isinstance(default_val, int):
+        return int(raw)
+    if isinstance(default_val, float):
+        return float(raw)
+    if isinstance(default_val, str) or default_val is None:
+        return None if raw.strip().lower() == "none" else raw
+    return raw
+
+
+def parse_car_spec(spec: str, index: int, base_car: CarConfig | None = None) -> CarConfig:
+    """Parses comma-separated `key=value` overrides into a `CarConfig`."""
+    base = CarConfig() if base_car is None else base_car
+    valid_fields = {f.name for f in fields(CarConfig)}
+    aliases = {"name": "car_name", "color": "car_color"}
+    overrides: dict = {
+        "car_name": f"Car {index + 1}",
+        "car_color": DEFAULT_CAR_COLORS[index % len(DEFAULT_CAR_COLORS)],
+    }
+    for token in spec.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid car spec token '{item}' (expected key=value)")
+        raw_key, raw_val = item.split("=", 1)
+        key = aliases.get(raw_key.strip(), raw_key.strip())
+        if key not in valid_fields:
+            raise ValueError(f"Unknown CarConfig field '{key}' in spec '{spec}'")
+        default_val = getattr(base, key)
+        overrides[key] = _coerce_field_value(raw_val.strip(), default_val)
+    return replace(base, **overrides)
