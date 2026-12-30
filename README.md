@@ -81,6 +81,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 - When completing a stage and handing off to the next, suggest writing a local `README.md` inside the finished stage folder to consolidate an accurate representation of that stage's implementation, including both implementation details and the updates/upgrades implemented since the previous stage.
 
 ## TODO
+- Investigate: why does the braking part of the spline prefer to curve inwards instead of staying straight? Maybe it needs a tiebreaker to incentivize path along the spline just a little? But that seems like a bad solution. Is it actually limiting itself by curving in, or is it a more optimal solution than I am imagining?
 - **Stage 7 — Spline-Indexed Sequence of Richer Convex Polygons (SFCs):** Pre-compute a shared spline-indexed sequence of 6–8-sided convex polygons tightly fitting the walls and assign each knot $k$ to its matched polygon by seed position prior to the solve.
 - **Solver Upgrade — Port to `acados`:** Upgrade from CasADi/IPOPT to `acados` (SQP-RTI) for real-time performance, especially with the added contingency braking knots.
 - **Learning Primer — Smooth Analytical Gradients in IPOPT:** Create a short learning primer explaining why IPOPT requires smooth analytical gradients (and why discrete polygon switching or non-differentiable outer-loop checks break interior-point convergence).
