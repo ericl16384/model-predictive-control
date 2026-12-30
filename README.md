@@ -93,6 +93,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
     - Currently the obstacles are visable by default, this is a known bug.
 - Investigate: why does the braking part of the spline prefer to curve inwards instead of staying straight? Maybe it needs a tiebreaker to incentivize path along the spline just a little? But that seems like a bad solution. Is it actually limiting itself by curving in, or is it a more optimal solution than I am imagining?
 - Investigate: now that the racing horizon has been extended to include a braking horizon, for a given MPC solution how do we know if the car's racing speed is limited by the car's kinematics or by the length of the racing horizon or by the length of the braking horizon? How can we approach this mathematically, and how can we determine what is the limiting factor by analyzing the solutions?
+- Investigate: Increase visualization render speed.
 - **Solver Upgrade — Port to `acados`:** Upgrade from CasADi/IPOPT to `acados` (SQP-RTI) for real-time performance, especially with the added contingency braking knots.
 - **Learning Primer — Smooth Analytical Gradients in IPOPT:** Create a short learning primer explaining why IPOPT requires smooth analytical gradients (and why discrete polygon switching or non-differentiable outer-loop checks break interior-point convergence).
 - **Stage 7 — Active Perception Mathematical Grounding:** Investigate the mathematical grounding of `g_vis · (p_k - p_0)` (world-frame displacement vs. spline-local lateral offset) on curving blind corners.
