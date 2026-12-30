@@ -130,7 +130,7 @@ class CarConfig:
     # Stage 5/6/7: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
     lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
     lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
-    lidar_range: float = 100.0                 # [m] max LiDAR range
+    lidar_range: float = 50.0                 # [m] max LiDAR range
     lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
     lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
     lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)
