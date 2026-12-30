@@ -45,6 +45,8 @@ class WorldConfig:
 
     # Visualization options
     enable_tiled_view: bool = False            # Deprecated: separate-world tiled comparison view (disabled by default due to render lag)
+    show_track_outline: bool = False           # Draw ground-truth track walls on the map
+    show_track_spline: bool = False            # Draw ground-truth track centerline spline on the map
 
 
 @dataclass

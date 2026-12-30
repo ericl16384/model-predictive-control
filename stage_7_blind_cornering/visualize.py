@@ -12,11 +12,13 @@ import colorsys
 import itertools
 import math
 import signal
+import time
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import PolyCollection
 from matplotlib.colors import to_hex, to_rgb
+from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Polygon, Rectangle
 from matplotlib.gridspec import GridSpec
 from matplotlib.widgets import Button, TextBox
@@ -359,19 +361,22 @@ def animate_results(
         zorder=1,
     )
 
-    (left_wall_line,) = ax_map.plot(
-        left_wall[:, 0], left_wall[:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls"
-    )
-    (right_wall_line,) = ax_map.plot(
-        right_wall[:, 0], right_wall[:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2
-    )
+    left_wall_line = None
+    right_wall_line = None
     cap_wall_line = None
-    if not periodic:
-        (cap_wall_line,) = ax_map.plot(
-            [left_wall[-1, 0], right_wall[-1, 0]],
-            [left_wall[-1, 1], right_wall[-1, 1]],
-            "-", color="#222222", lw=1.8, alpha=0.75, zorder=2,
+    if cfg.show_track_outline:
+        (left_wall_line,) = ax_map.plot(
+            left_wall[:, 0], left_wall[:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls"
         )
+        (right_wall_line,) = ax_map.plot(
+            right_wall[:, 0], right_wall[:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2
+        )
+        if not periodic:
+            (cap_wall_line,) = ax_map.plot(
+                [left_wall[-1, 0], right_wall[-1, 0]],
+                [left_wall[-1, 1], right_wall[-1, 1]],
+                "-", color="#222222", lw=1.8, alpha=0.75, zorder=2,
+            )
 
     obstacle_patches = []
     if obstacles is not None and len(obstacles) > 0:
@@ -407,9 +412,11 @@ def animate_results(
     (trail_line,) = ax_map.plot(
         [], [], "-o", color="#1f77b4", lw=1.0, ms=2.0, mew=0, zorder=4.0, label="Driven"
     )
-    (spline_rest_line,) = ax_map.plot(
-        center[:, 0], center[:, 1], ":", color="#7b2cbf", lw=1.1, alpha=0.38, zorder=4.4, label="Track centerline"
-    )
+    spline_rest_line = None
+    if cfg.show_track_spline:
+        (spline_rest_line,) = ax_map.plot(
+            center[:, 0], center[:, 1], ":", color="#7b2cbf", lw=1.1, alpha=0.38, zorder=4.4, label="Track centerline"
+        )
     (local_bspline_line,) = ax_map.plot(
         [], [], "--", color="#00b4d8", lw=1.4, alpha=0.90, zorder=4.6, label="Local B-spline"
     )
@@ -551,7 +558,11 @@ def animate_results(
         ax_gg.set_ylabel("a_long [m/s²]")
         ax_gg.legend(loc="upper right", fontsize=8)
 
-    map_artists = [occ_img, left_wall_line, right_wall_line]
+    map_artists = [occ_img]
+    if left_wall_line is not None:
+        map_artists.append(left_wall_line)
+    if right_wall_line is not None:
+        map_artists.append(right_wall_line)
     if cap_wall_line is not None:
         map_artists.append(cap_wall_line)
     map_artists.extend(obstacle_patches)
@@ -560,7 +571,7 @@ def animate_results(
         sfc_polys,
         vis_grad_line,
         trail_line,
-        spline_rest_line,
+        *([spline_rest_line] if spline_rest_line is not None else []),
         local_bspline_line,
         proj_link,
         horizon_dots_line,
@@ -637,8 +648,55 @@ def animate_results(
         if is_live:
             source.request_stop()
 
+    graph_axes = (ax_v, ax_a, ax_delta, ax_prof)
+    scrub = {"active": False, "was_paused": False, "last_draw_t": 0.0}
+
+    def _scrub_to_xdata(xdata: float) -> None:
+        n_ready = source.status()[0] if is_live else n_total
+        if n_ready <= 0:
+            return
+        play["frame"] = int(np.clip(round(float(xdata) / cfg.dt), 0, n_ready - 1))
+
+    def on_mouse_press(event):
+        if event.button != 1 or event.inaxes not in graph_axes or event.xdata is None:
+            return
+        tb = getattr(fig.canvas, "toolbar", None)
+        if tb is not None and getattr(tb, "mode", ""):
+            return
+        scrub["was_paused"] = play["paused"]
+        scrub["active"] = True
+        play["paused"] = True
+        scrub["last_draw_t"] = time.perf_counter()
+        _scrub_to_xdata(event.xdata)
+
+    def on_mouse_move(event):
+        if not scrub["active"]:
+            return
+        now = time.perf_counter()
+        if now - scrub["last_draw_t"] < 0.04:
+            return
+        if event.inaxes in graph_axes and event.xdata is not None:
+            xdata = event.xdata
+        elif event.x is not None and event.y is not None:
+            xdata = float(ax_v.transData.inverted().transform((event.x, event.y))[0])
+        else:
+            return
+        _scrub_to_xdata(xdata)
+        scrub["last_draw_t"] = now
+
+    def on_mouse_release(event):
+        if not scrub["active"]:
+            return
+        if event.inaxes in graph_axes and event.xdata is not None:
+            _scrub_to_xdata(event.xdata)
+        scrub["active"] = False
+        play["paused"] = scrub["was_paused"]
+
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
+    fig.canvas.mpl_connect("button_press_event", on_mouse_press)
+    fig.canvas.mpl_connect("motion_notify_event", on_mouse_move)
+    fig.canvas.mpl_connect("button_release_event", on_mouse_release)
 
     def sync_vis_grid(target_frame: int, origins: np.ndarray, angles: np.ndarray, ranges: np.ndarray, hits: np.ndarray):
         if target_frame == play["grid_frame"]:
@@ -1032,16 +1090,19 @@ def animate_comparison(
     )
     ov_static_walls = []
     base_tr = tracks[0]
-    (ov_lw,) = ax_map_overlay.plot(base_tr["left"][:, 0], base_tr["left"][:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls")
-    (ov_rw,) = ax_map_overlay.plot(base_tr["right"][:, 0], base_tr["right"][:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2)
-    ov_static_walls.extend([ov_lw, ov_rw])
-    if not periodics[0]:
-        (ov_cap,) = ax_map_overlay.plot(
-            [base_tr["left"][-1, 0], base_tr["right"][-1, 0]],
-            [base_tr["left"][-1, 1], base_tr["right"][-1, 1]],
-            "-", color="#222222", lw=1.8, alpha=0.75, zorder=2,
-        )
-        ov_static_walls.append(ov_cap)
+    show_outline_ov = bool(getattr(cfgs[0], "show_track_outline", False))
+    show_spline_ov = bool(getattr(cfgs[0], "show_track_spline", False))
+    if show_outline_ov:
+        (ov_lw,) = ax_map_overlay.plot(base_tr["left"][:, 0], base_tr["left"][:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2, label="True walls")
+        (ov_rw,) = ax_map_overlay.plot(base_tr["right"][:, 0], base_tr["right"][:, 1], "-", color="#222222", lw=1.1, alpha=0.65, zorder=2)
+        ov_static_walls.extend([ov_lw, ov_rw])
+        if not periodics[0]:
+            (ov_cap,) = ax_map_overlay.plot(
+                [base_tr["left"][-1, 0], base_tr["right"][-1, 0]],
+                [base_tr["left"][-1, 1], base_tr["right"][-1, 1]],
+                "-", color="#222222", lw=1.8, alpha=0.75, zorder=2,
+            )
+            ov_static_walls.append(ov_cap)
     base_obs = base_tr.get("obstacles", None)
     if base_obs is not None and len(base_obs) > 0:
         for ox, oy, orad in base_obs:
@@ -1059,7 +1120,9 @@ def animate_comparison(
         linewidths=0.7, zorder=3.2,
     )
     ax_map_overlay.add_collection(ov_sfc_polys)
-    (ov_center_line,) = ax_map_overlay.plot(base_tr["center"][:, 0], base_tr["center"][:, 1], ":", color="#7b2cbf", lw=1.0, alpha=0.35, zorder=3.4)
+    ov_center_line = None
+    if show_spline_ov:
+        (ov_center_line,) = ax_map_overlay.plot(base_tr["center"][:, 0], base_tr["center"][:, 1], ":", color="#7b2cbf", lw=1.0, alpha=0.35, zorder=3.4)
     (ov_vis_grad,) = ax_map_overlay.plot([], [], "-", color="#32cd32", lw=1.4, zorder=3.6)
     (ov_bspline_line,) = ax_map_overlay.plot([], [], "--", color="#00b4d8", lw=1.3, alpha=0.85, zorder=4.6)
     (ov_proj_link,) = ax_map_overlay.plot([], [], ":", color="magenta", lw=1.0, zorder=4.7)
@@ -1122,16 +1185,18 @@ def animate_comparison(
                 vis_grids[i].to_rgb(), origin="lower", extent=vis_grids[i].extent,
                 interpolation="nearest", zorder=1,
             )
-            (t_lw,) = ax_t.plot(tr["left"][:, 0], tr["left"][:, 1], "-", color="#222222", lw=0.9, alpha=0.65, zorder=2)
-            (t_rw,) = ax_t.plot(tr["right"][:, 0], tr["right"][:, 1], "-", color="#222222", lw=0.9, alpha=0.65, zorder=2)
-            t_statics = [t_lw, t_rw]
-            if not periodics[i]:
-                (t_cap,) = ax_t.plot(
-                    [tr["left"][-1, 0], tr["right"][-1, 0]],
-                    [tr["left"][-1, 1], tr["right"][-1, 1]],
-                    "-", color="#222222", lw=1.4, alpha=0.75, zorder=2,
-                )
-                t_statics.append(t_cap)
+            t_statics = []
+            if bool(getattr(cfgs[i], "show_track_outline", False)):
+                (t_lw,) = ax_t.plot(tr["left"][:, 0], tr["left"][:, 1], "-", color="#222222", lw=0.9, alpha=0.65, zorder=2)
+                (t_rw,) = ax_t.plot(tr["right"][:, 0], tr["right"][:, 1], "-", color="#222222", lw=0.9, alpha=0.65, zorder=2)
+                t_statics.extend([t_lw, t_rw])
+                if not periodics[i]:
+                    (t_cap,) = ax_t.plot(
+                        [tr["left"][-1, 0], tr["right"][-1, 0]],
+                        [tr["left"][-1, 1], tr["right"][-1, 1]],
+                        "-", color="#222222", lw=1.4, alpha=0.75, zorder=2,
+                    )
+                    t_statics.append(t_cap)
             obs = tr.get("obstacles", None)
             if obs is not None and len(obs) > 0:
                 for ox, oy, orad in obs:
@@ -1149,7 +1214,9 @@ def animate_comparison(
                 linewidths=0.6, zorder=3.2,
             )
             ax_t.add_collection(t_sfc)
-            (t_center,) = ax_t.plot(tr["center"][:, 0], tr["center"][:, 1], ":", color="#7b2cbf", lw=0.9, alpha=0.35, zorder=3.4)
+            t_center = None
+            if bool(getattr(cfgs[i], "show_track_spline", False)):
+                (t_center,) = ax_t.plot(tr["center"][:, 0], tr["center"][:, 1], ":", color="#7b2cbf", lw=0.9, alpha=0.35, zorder=3.4)
             (t_vis_grad,) = ax_t.plot([], [], "-", color="#32cd32", lw=1.2, zorder=3.6)
             (t_trail,) = ax_t.plot([], [], "-o", color=sh["trail"], lw=1.0, ms=1.6, mew=0, zorder=4.0)
             (t_bspline,) = ax_t.plot([], [], "--", color="#00b4d8", lw=1.1, alpha=0.85, zorder=4.6)
@@ -1185,7 +1252,9 @@ def animate_comparison(
             ax_t.tick_params(labelsize=6.5)
 
             t_artists = [
-                t_occ, *t_statics, t_sfc_tail, t_sfc, t_center, t_vis_grad, t_trail, t_bspline, t_proj,
+                t_occ, *t_statics, t_sfc_tail, t_sfc,
+                *([t_center] if t_center is not None else []),
+                t_vis_grad, t_trail, t_bspline, t_proj,
                 t_hz_dots, t_hz_hue, t_hz_other, t_hz_accel, t_hz_brake, t_tail, t_fs_trail,
                 t_car, *t_circles, t_lidar, t_unready_hatch,
             ]
@@ -1240,8 +1309,23 @@ def animate_comparison(
     )
     fig._widgets = [mode_btn, *focus_btns, trail_box]
 
-    # --- Right Column: 4 Stacked Telemetry Plots (All Cars Overlaid, Halved Line Weights) ---
-    gs_right = gs[0, 1].subgridspec(4, 1, height_ratios=[1.0, 1.0, 0.9, 0.95], hspace=0.14)
+    # --- Right Column: Consolidated Car Legend + 4 Stacked Telemetry Plots (Halved Line Weights) ---
+    gs_right = gs[0, 1].subgridspec(5, 1, height_ratios=[0.18, 1.0, 1.0, 0.9, 0.95], hspace=0.14)
+    ax_car_legend = fig.add_subplot(gs_right[0])
+    ax_car_legend.axis("off")
+    car_legend_handles = [
+        Line2D([0], [0], color=car_colors[i], lw=1.8, label=car_names[i])
+        for i in range(n_cars)
+    ]
+    ax_car_legend.legend(
+        handles=car_legend_handles,
+        loc="center",
+        ncol=min(n_cars, 4),
+        fontsize=7.4,
+        frameon=True,
+        framealpha=0.9,
+    )
+
     max_t_end = max(max(cfgs[i].dt, n_totals[i] * cfgs[i].dt) for i in range(n_cars))
     max_speed_all = max(cfgs[i].max_speed for i in range(n_cars))
     max_accel_all = max(cfgs[i].max_accel for i in range(n_cars))
@@ -1249,8 +1333,8 @@ def animate_comparison(
     max_steer_deg_all = max(np.rad2deg(cfgs[i].max_steer) for i in range(n_cars))
     dt_ms_ref = cfgs[0].dt * 1000.0
 
-    ax_v = fig.add_subplot(gs_right[0])
-    v_lines = [ax_v.plot([], [], color=car_colors[i], lw=0.7, label=car_names[i])[0] for i in range(n_cars)]
+    ax_v = fig.add_subplot(gs_right[1])
+    v_lines = [ax_v.plot([], [], color=car_colors[i], lw=0.7)[0] for i in range(n_cars)]
     (vt_focus_line,) = ax_v.plot([], [], color="#555555", ls="--", lw=0.5, alpha=0.8, label="v_theta (focus)")
     ax_v.axhline(max_speed_all, color="red", ls=":", lw=0.5)
     cursor_v = ax_v.axvline(0, color="red", lw=0.6)
@@ -1259,10 +1343,10 @@ def animate_comparison(
     ax_v.set_ylabel("Vel [m/s]")
     ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
-    ax_v.legend(loc="lower right", fontsize=6.8, ncol=min(n_cars + 1, 3))
+    ax_v.legend(loc="lower right", fontsize=6.8)
 
-    ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
-    a_lines = [ax_a.plot([], [], color=car_colors[i], lw=0.7, label=car_names[i])[0] for i in range(n_cars)]
+    ax_a = fig.add_subplot(gs_right[2], sharex=ax_v)
+    a_lines = [ax_a.plot([], [], color=car_colors[i], lw=0.7)[0] for i in range(n_cars)]
     (power_focus_line,) = ax_a.plot([], [], color="purple", ls="--", lw=0.45, alpha=0.8, label="power (focus)")
     ax_a.axhline(0.0, color="gray", ls=":", lw=0.5)
     ax_a.axhline(min_brake_all, color="red", ls=":", lw=0.5)
@@ -1271,10 +1355,10 @@ def animate_comparison(
     ax_a.set_ylabel("Accel [m/s²]")
     ax_a.tick_params(labelbottom=False)
     ax_a.grid(True, alpha=0.3)
-    ax_a.legend(loc="lower right", fontsize=6.6, ncol=min(n_cars + 1, 3))
+    ax_a.legend(loc="lower right", fontsize=6.6)
 
-    ax_delta = fig.add_subplot(gs_right[2], sharex=ax_v)
-    steer_lines = [ax_delta.plot([], [], color=car_colors[i], lw=0.7, label=car_names[i])[0] for i in range(n_cars)]
+    ax_delta = fig.add_subplot(gs_right[3], sharex=ax_v)
+    steer_lines = [ax_delta.plot([], [], color=car_colors[i], lw=0.7)[0] for i in range(n_cars)]
     ax_delta.axhline(0.0, color="gray", ls=":", lw=0.5)
     ax_delta.axhline(max_steer_deg_all, color="red", ls=":", lw=0.5)
     ax_delta.axhline(-max_steer_deg_all, color="red", ls=":", lw=0.5)
@@ -1284,9 +1368,9 @@ def animate_comparison(
     ax_delta.tick_params(labelbottom=False)
     ax_delta.grid(True, alpha=0.3)
 
-    ax_prof = fig.add_subplot(gs_right[3], sharex=ax_v)
+    ax_prof = fig.add_subplot(gs_right[4], sharex=ax_v)
     solve_lines = [
-        ax_prof.plot([], [], color=car_colors[i], lw=0.7, zorder=3.0, label=f"{car_names[i]} MPC")[0]
+        ax_prof.plot([], [], color=car_colors[i], lw=0.7, zorder=3.0)[0]
         for i in range(n_cars)
     ]
     dt_cap_line = ax_prof.axhline(dt_ms_ref, color="red", ls=":", lw=0.6, zorder=4.0, label=f"dt ({dt_ms_ref:.0f} ms)")
@@ -1295,11 +1379,13 @@ def animate_comparison(
     ax_prof.set_ylabel("Compute [ms]")
     ax_prof.set_xlabel("Time [s]")
     ax_prof.grid(True, alpha=0.3)
-    prof_legend = ax_prof.legend(loc="upper right", fontsize=6.5, ncol=min(n_cars + 1, 3), framealpha=0.88)
+    prof_legend = ax_prof.legend(loc="upper right", fontsize=6.5, framealpha=0.88)
     prof_legend.set_zorder(6.0)
 
     overlay_artists = [
-        ov_occ_img, *ov_static_walls, ov_sfc_tail_polys, ov_sfc_polys, ov_center_line, ov_vis_grad,
+        ov_occ_img, *ov_static_walls, ov_sfc_tail_polys, ov_sfc_polys,
+        *([ov_center_line] if ov_center_line is not None else []),
+        ov_vis_grad,
         ov_bspline_line, ov_proj_link, ov_lidar_hits, *ov_circle_patches,
         ov_hz_other, ov_hz_accel, ov_hz_brake,
         *ov_trails, *ov_fs_trails, *ov_hz_dots, *ov_hz_hue, *ov_tail_lines, *ov_car_patches,
@@ -1465,8 +1551,56 @@ def animate_comparison(
     def on_close(_event):
         request_stop_all()
 
+    graph_axes = (ax_v, ax_a, ax_delta, ax_prof)
+    scrub = {"active": False, "was_paused": False, "last_draw_t": 0.0}
+
+    def _scrub_to_xdata(xdata: float) -> None:
+        foc = play["focus"]
+        n_ready_foc = sources[foc].status()[0] if is_live_list[foc] else n_totals[foc]
+        if n_ready_foc <= 0:
+            return
+        play["frame"] = int(np.clip(round(float(xdata) / cfgs[foc].dt), 0, n_ready_foc - 1))
+
+    def on_mouse_press(event):
+        if event.button != 1 or event.inaxes not in graph_axes or event.xdata is None:
+            return
+        tb = getattr(fig.canvas, "toolbar", None)
+        if tb is not None and getattr(tb, "mode", ""):
+            return
+        scrub["was_paused"] = play["paused"]
+        scrub["active"] = True
+        play["paused"] = True
+        scrub["last_draw_t"] = time.perf_counter()
+        _scrub_to_xdata(event.xdata)
+
+    def on_mouse_move(event):
+        if not scrub["active"]:
+            return
+        now = time.perf_counter()
+        if now - scrub["last_draw_t"] < 0.04:
+            return
+        if event.inaxes in graph_axes and event.xdata is not None:
+            xdata = event.xdata
+        elif event.x is not None and event.y is not None:
+            xdata = float(ax_v.transData.inverted().transform((event.x, event.y))[0])
+        else:
+            return
+        _scrub_to_xdata(xdata)
+        scrub["last_draw_t"] = now
+
+    def on_mouse_release(event):
+        if not scrub["active"]:
+            return
+        if event.inaxes in graph_axes and event.xdata is not None:
+            _scrub_to_xdata(event.xdata)
+        scrub["active"] = False
+        play["paused"] = scrub["was_paused"]
+
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
+    fig.canvas.mpl_connect("button_press_event", on_mouse_press)
+    fig.canvas.mpl_connect("motion_notify_event", on_mouse_move)
+    fig.canvas.mpl_connect("button_release_event", on_mouse_release)
 
     def sync_grid_for(car_idx: int, target_frame: int, data: dict) -> bool:
         if target_frame == play["grid_frames"][car_idx]:
@@ -1864,6 +1998,9 @@ def animate_comparison(
         "toggle_mode": toggle_mode,
         "toggle_hue": toggle_hue,
         "on_trail_change": on_trail_change,
+        "on_mouse_press": on_mouse_press,
+        "on_mouse_move": on_mouse_move,
+        "on_mouse_release": on_mouse_release,
         "init": init,
         "update": update,
         "play": play,
@@ -1874,6 +2011,12 @@ def animate_comparison(
         "trail_ghost": trail_ghost,
         "ov_car_patches": ov_car_patches,
         "ov_trails": ov_trails,
+        "ov_static_walls": ov_static_walls,
+        "ov_center_line": ov_center_line,
+        "ax_car_legend": ax_car_legend,
+        "ax_v": ax_v,
+        "ax_a": ax_a,
+        "ax_delta": ax_delta,
         "ax_prof": ax_prof,
         "tile_bundle": tile_bundle,
         "tiled_enabled": tiled_enabled,
@@ -1931,6 +2074,8 @@ if __name__ == "__main__":
     parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
     parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
     parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
+    parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")
+    parser.add_argument("--show-track-spline", action="store_true", help="Show ground-truth track centerline spline on the map")
     parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")
     parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel (single-car mode)")
     args = parser.parse_args()
@@ -1939,6 +2084,11 @@ if __name__ == "__main__":
         if len(args.compare) < 2:
             parser.error("--compare requires at least 2 .npz checkpoint paths.")
         comp_sources = [_checkpoint_to_source_dict(load_checkpoint(p)) for p in args.compare]
+        for src in comp_sources:
+            if args.show_track_outline:
+                src["cfg"].show_track_outline = True
+            if args.show_track_spline:
+                src["cfg"].show_track_spline = True
         animate_comparison(
             comp_sources,
             view_mode=args.view_mode,
@@ -1957,6 +2107,10 @@ if __name__ == "__main__":
             world.sim_duration = args.duration
         if args.enable_tiled_view:
             world.enable_tiled_view = True
+        if args.show_track_outline:
+            world.show_track_outline = True
+        if args.show_track_spline:
+            world.show_track_spline = True
 
         base_car = CarConfig()
         if args.no_event_log:
@@ -2001,6 +2155,10 @@ if __name__ == "__main__":
             cfg.track_type = args.track
         if args.obstacles:
             cfg.add_obstacles = True
+        if args.show_track_outline:
+            cfg.show_track_outline = True
+        if args.show_track_spline:
+            cfg.show_track_spline = True
         if args.no_event_log:
             cfg.enable_event_log = False
         if args.match_car_color:

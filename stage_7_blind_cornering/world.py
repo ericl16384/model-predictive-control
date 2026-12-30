@@ -739,43 +739,40 @@ class OccupancyGrid:
 
     def to_rgb(self) -> np.ndarray:
         """
-        Renders the log-odds grid as an (H, W, 3) uint8 RGB image:
-        - Grayscale base encoding continuous log-odds confidence.
-        - Green tint on confirmed FREE cells (l <= log_odds_free_thresh).
-        - Red tint on confirmed OCCUPIED cells (l >= log_odds_occ_thresh).
+        Renders the log-odds grid as a pure-greyscale (H, W, 3) uint8 RGB image with
+        perceptually-spaced luminance discontinuities across both thresholds:
+        - Confirmed OCCUPIED (l >= log_odds_occ_thresh): charcoal [0.24] -> pure black [0.00].
+        - UNKNOWN (free_thresh < l < occ_thresh):       medium grey [0.56 -> 0.42].
+        - Confirmed FREE (l <= log_odds_free_thresh):   light grey [0.74] -> near-white [0.98],
+          curved (t ** 0.75) to compensate for logarithmic/sRGB perception in bright shades.
         """
         lo = self.log_odds
-        l_min = self.cfg.log_odds_min
-        l_max = self.cfg.log_odds_max
+        l_min = float(self.cfg.log_odds_min)
+        l_max = float(self.cfg.log_odds_max)
+        f_th = float(self.cfg.log_odds_free_thresh)
+        o_th = float(self.cfg.log_odds_occ_thresh)
 
-        gray = np.full(lo.shape, 0.62, dtype=np.float32)
-        neg = lo < 0.0
-        pos = lo > 0.0
-        if np.any(neg):
-            gray[neg] = 0.62 + 0.33 * (lo[neg] / l_min)
-        if np.any(pos):
-            gray[pos] = 0.62 - 0.47 * (lo[pos] / l_max)
+        # UNKNOWN band: [0.56 at free_thresh -> 0.42 at occ_thresh]
+        span_unk = max(o_th - f_th, 1e-6)
+        t_unk = np.clip((lo - f_th) / span_unk, 0.0, 1.0).astype(np.float32)
+        gray = 0.56 - 0.14 * t_unk
 
-        r = gray.copy()
-        g = gray.copy()
-        b = gray.copy()
-
-        free_mask = lo <= self.cfg.log_odds_free_thresh
+        # Confirmed FREE band: [0.74 at free_thresh -> 0.98 at log_odds_min] (0.18 jump from 0.56)
+        free_mask = lo <= f_th
         if np.any(free_mask):
-            w_g = 0.28
-            r[free_mask] = (1.0 - w_g) * gray[free_mask] + w_g * 0.25
-            g[free_mask] = (1.0 - w_g) * gray[free_mask] + w_g * 0.92
-            b[free_mask] = (1.0 - w_g) * gray[free_mask] + w_g * 0.30
+            span_free = max(f_th - l_min, 1e-6)
+            t_free = np.clip((f_th - lo[free_mask]) / span_free, 0.0, 1.0).astype(np.float32)
+            gray[free_mask] = 0.74 + 0.24 * np.power(t_free, 0.75)
 
-        occ_mask = lo >= self.cfg.log_odds_occ_thresh
+        # Confirmed OCCUPIED band: [0.24 at occ_thresh -> 0.00 at log_odds_max] (0.18 jump from 0.42)
+        occ_mask = lo >= o_th
         if np.any(occ_mask):
-            w_r = 0.48
-            r[occ_mask] = (1.0 - w_r) * gray[occ_mask] + w_r * 0.92
-            g[occ_mask] = (1.0 - w_r) * gray[occ_mask] + w_r * 0.10
-            b[occ_mask] = (1.0 - w_r) * gray[occ_mask] + w_r * 0.10
+            span_occ = max(l_max - o_th, 1e-6)
+            t_occ = np.clip((lo[occ_mask] - o_th) / span_occ, 0.0, 1.0).astype(np.float32)
+            gray[occ_mask] = 0.24 * (1.0 - t_occ)
 
-        rgb = np.stack([r, g, b], axis=-1)
-        return np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
+        rgb_u8 = np.clip(gray * 255.0, 0.0, 255.0).astype(np.uint8)
+        return np.stack([rgb_u8, rgb_u8, rgb_u8], axis=-1)
 
 
 # --- Stage 7 Bridge Helpers (Move/Extend into planner.py in Stage 8) ---
