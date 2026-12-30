@@ -53,13 +53,16 @@ class SimConfig:
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
     a_lat_safe_ratio: float = 0.7              # [-] conservative cornering friction fraction for v_cap
-    use_vcap: bool = False                     # Disabled while preparing braking-spline Anti-ICS replacement
+    use_vcap: bool = False                     # Disabled (superseded by embedded contingency braking tail)
     vcap_n_knots: int = 50                     # [-] 1D uniform cubic B-spline control points for v_cap
+    use_contingency_tail: bool = True          # Embedded coarse contingency braking tail (Anti-ICS)
+    contingency_knots: int = 10                # [-] N_b coarse braking knots attached at end of horizon
+    contingency_dt: float = 0.6                # [s] coarse time step dt_b per contingency knot
     e_psi_term_max: float = np.deg2rad(25.0)   # [rad] tightened terminal heading alignment bound
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
 
     # Stage 7: Zero-Rebuild Local Uniform Cubic B-Spline & Min-Curvature Pass
-    bspline_n_ctrl: int = 50                   # [-] M control points in local NLP spline window
+    bspline_n_ctrl: int = 75                   # [-] M control points in local NLP spline window (covers horizon + tail)
     bspline_ctrl_ds: float = 3.0               # [m] nominal arc-length spacing per control point
     bspline_n_back: int = 3                    # [-] control points anchored behind vehicle
     bspline_smooth_iters: int = 0              # [-] temporarily disabled (0) to isolate SFC/control behavior
@@ -150,6 +153,17 @@ class SimConfig:
         horizon_reach = self.horizon * self.dt * self.max_speed + self.front_reach
         stop_dist = self.max_speed * self.t_delay + (self.max_speed ** 2) / (2.0 * self.a_brake_safe)
         return horizon_reach + stop_dist + 5.0
+
+    @property
+    def spline_pad_fwd(self) -> float:
+        """Programmatic forward spline extension covering horizon, contingency tail, local B-spline, and footprint."""
+        tail_reach = (
+            self.contingency_knots * self.contingency_dt * self.max_speed
+            if self.use_contingency_tail
+            else 0.0
+        )
+        horizon_reach = self.horizon * self.dt * self.max_speed
+        return max(self.frontier_scan_max, horizon_reach + tail_reach, self.bspline_active_length) + self.front_reach
 
     @property
     def sfc_max_long_fwd(self) -> float:

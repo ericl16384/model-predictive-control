@@ -111,6 +111,7 @@ def save_checkpoint(
         "g_vis": logs["g_vis"][:n_completed],
         "bspline_ctrl": logs["bspline_ctrl"][:n_completed],
         "sfc_corners": logs["sfc_corners"][:n_completed],
+        "contingency_preds": logs["contingency_preds"][:n_completed],
         # Exact runner, occupancy grid & warm-start resume state
         "rs_a_prev": np.array(resume_state["a_prev"], dtype=np.float64),
         "rs_v_theta_prev": np.array(resume_state["v_theta_prev"], dtype=np.float64),
@@ -194,6 +195,11 @@ def load_checkpoint(filepath: str | Path) -> dict:
                 if "sfc_corners" in d
                 else np.zeros((n_completed, cfg.horizon, 4, 2), dtype=np.float32)
             ),
+            "contingency_preds": (
+                np.array(d["contingency_preds"])
+                if "contingency_preds" in d
+                else np.full((n_completed, 5, cfg.contingency_knots + 1), np.nan, dtype=np.float32)
+            ),
         }
         resume_state = {
             "a_prev": float(d["rs_a_prev"].item()),
@@ -235,7 +241,7 @@ class LiveSimBuffer:
         "failsafe_mode", "converged",
         "lidar_origins", "lidar_angles", "lidar_ranges", "lidar_hits",
         "mapped_free_area", "mapped_occ_area",
-        "vcap_0", "g_vis", "bspline_ctrl", "sfc_corners",
+        "vcap_0", "g_vis", "bspline_ctrl", "sfc_corners", "contingency_preds",
     )
 
     def __init__(
@@ -294,6 +300,7 @@ class LiveSimBuffer:
         self.g_vis = np.zeros((n_steps, 2), dtype=np.float64)
         self.bspline_ctrl = np.zeros((n_steps, 2, cfg.bspline_n_ctrl), dtype=np.float32)
         self.sfc_corners = np.zeros((n_steps, cfg.horizon, 4, 2), dtype=np.float32)
+        self.contingency_preds = np.full((n_steps, 5, cfg.contingency_knots + 1), np.nan, dtype=np.float32)
 
         self.n_completed: int = 0
         self.done: bool = False

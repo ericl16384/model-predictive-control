@@ -236,6 +236,10 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
     (horizon_other_line,) = ax_map.plot([], [], "-", color="#ff7f0e", lw=1.0, zorder=5.0, label="MPC: other")
     (horizon_accel_line,) = ax_map.plot([], [], "-", color="#ffd700", lw=1.0, zorder=5.0, label="MPC: fric+accel")
     (horizon_brake_line,) = ax_map.plot([], [], "-", color="#d62728", lw=1.0, zorder=5.0, label="MPC: fric+brake")
+    (contingency_tail_line,) = ax_map.plot(
+        [], [], "--o", color="#9b59b6", lw=1.4, ms=3.2, mew=0, alpha=0.9, zorder=5.1,
+        label="Contingency braking tail",
+    )
     (failsafe_brake_trail_line,) = ax_map.plot([], [], "-", color="#ff0040", lw=2.0, zorder=5.5, label="Driven: FAILSAFE_BRAKE")
 
     # Active perception visibility gradient indicator (drawn underneath blue path for all driven steps)
@@ -374,6 +378,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         horizon_other_line,
         horizon_accel_line,
         horizon_brake_line,
+        contingency_tail_line,
         failsafe_brake_trail_line,
         car_patch,
         *circle_patches,
@@ -467,6 +472,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             g_vis_arr = getattr(source, "g_vis", np.zeros((len(solve_ms), 2)))
             bspline_ctrl_arr = getattr(source, "bspline_ctrl", None)
             sfc_corners_arr = getattr(source, "sfc_corners", None)
+            contingency_preds_arr = getattr(source, "contingency_preds", None)
         else:
             n_ready, done, err = n_total, True, None
             states = source["states"]
@@ -493,6 +499,7 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
             g_vis_arr = source.get("g_vis", np.zeros((len(solve_ms), 2)))
             bspline_ctrl_arr = source.get("bspline_ctrl", None)
             sfc_corners_arr = source.get("sfc_corners", None)
+            contingency_preds_arr = source.get("contingency_preds", None)
 
         if n_ready == 0:
             status_msg = f"ERROR: {err}" if err else f"Generating step 0/{n_total}..."
@@ -613,6 +620,12 @@ def animate_results(source: dict | LiveSimBuffer, show_kamm_circle: bool = False
         horizon_brake_line.set_data(bx, by)
         horizon_accel_line.set_data(ax_seg, ay_seg)
         horizon_other_line.set_data(ox_seg, oy_seg)
+        if contingency_preds_arr is not None and np.all(np.isfinite(contingency_preds_arr[frame, :2, :])):
+            contingency_tail_line.set_data(
+                contingency_preds_arr[frame, 0, :], contingency_preds_arr[frame, 1, :]
+            )
+        else:
+            contingency_tail_line.set_data([], [])
 
         proj_link.set_data([x, xr], [y, yr])
 

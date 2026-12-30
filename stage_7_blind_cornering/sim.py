@@ -74,7 +74,7 @@ def _unpack_track_spec(spec, cfg: SimConfig) -> dict:
 
 def _build_reference_spline(spec: dict, cfg: SimConfig) -> ReferenceSpline:
     """Constructs `ReferenceSpline` with optional asymmetric half-width profiles."""
-    pad_fwd = cfg.horizon * cfg.dt * cfg.max_speed + 25.0
+    pad_fwd = cfg.spline_pad_fwd
     kwargs = {"pad_fwd": pad_fwd, "periodic": spec["periodic"]}
     sig = inspect.signature(ReferenceSpline.__init__)
     if "hw_left" in sig.parameters and spec["hw_left"] is not None:
@@ -280,6 +280,7 @@ def _run_loop(
     last_valid_U = resume_state["last_valid_U"]
     last_valid_X = resume_state["last_valid_X"]
     last_valid_V_theta = resume_state["last_valid_V_theta"]
+    last_valid_X_b = None
 
     def current_resume_state() -> dict:
         return {
@@ -386,6 +387,35 @@ def _run_loop(
                 sfc_Ay = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
                 sfc_b = np.ones((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
                 sfc_corners = np.zeros((cfg.horizon, 4, 2), dtype=np.float64)
+
+            if cfg.use_contingency_tail and cfg.use_sfcs:
+                if (
+                    last_valid_X_b is not None
+                    and fail_count <= 1
+                    and last_valid_X_b.shape == (5, cfg.contingency_knots + 1)
+                ):
+                    tail_seed_xy = last_valid_X_b[:2, 1:].T
+                    tail_seed_headings = last_valid_X_b[2, 1:]
+                else:
+                    v_curr = max(float(last_valid_X[3, -1]) if last_valid_X is not None else float(state[3]), 0.0)
+                    a_dec = cfg.a_brake_safe
+                    s_tail = np.empty(cfg.contingency_knots, dtype=np.float64)
+                    s_acc = float(s_seed[-1])
+                    for j in range(cfg.contingency_knots):
+                        v_next = max(0.0, v_curr - a_dec * cfg.contingency_dt)
+                        s_acc += 0.5 * (v_curr + v_next) * cfg.contingency_dt
+                        s_tail[j] = s_acc
+                        v_curr = v_next
+                    pos_t, dpos_t, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_tail / cfg.bspline_ctrl_ds)
+                    tail_seed_xy = pos_t.T
+                    tail_seed_headings = np.arctan2(dpos_t[1], dpos_t[0])
+                sfc_b_Ax, sfc_b_Ay, sfc_b_b, _ = extract_oriented_rectangle_sfcs(
+                    tail_seed_xy, tail_seed_headings, occ_grid, cfg
+                )
+            else:
+                sfc_b_Ax = None
+                sfc_b_Ay = None
+                sfc_b_b = None
             if cfg.use_vcap:
                 vcap_ctrl, vcap_0 = compute_kamm_vcap(ctrl_pts, theta_loc0, theta_frontier_loc, cfg)
             else:
@@ -422,6 +452,10 @@ def _run_loop(
                     vcap_ctrl,
                     g_vis,
                     s_start=local_sp["s_start"],
+                    theta_frontier_loc=theta_frontier_loc,
+                    sfc_b_Ax=sfc_b_Ax,
+                    sfc_b_Ay=sfc_b_Ay,
+                    sfc_b_b=sfc_b_b,
                 )
 
             if sol["converged"]:
@@ -433,6 +467,7 @@ def _run_loop(
                 last_valid_U = sol["U_pred"]
                 last_valid_X = sol["X_pred"]
                 last_valid_V_theta = sol["V_theta_pred"]
+                last_valid_X_b = sol.get("X_b_pred")
             else:
                 fail_count += 1
                 if fail_count == 1 and last_valid_U is not None and last_valid_U.shape[1] >= 2:
@@ -450,6 +485,13 @@ def _run_loop(
                         if last_valid_X is not None
                         else np.repeat(state[:, None], cfg.horizon + 1, axis=1)
                     )
+
+            if sol["converged"] and sol.get("X_b_pred") is not None:
+                X_b_log = sol["X_b_pred"]
+            elif last_valid_X_b is not None:
+                X_b_log = last_valid_X_b
+            else:
+                X_b_log = np.full((5, cfg.contingency_knots + 1), np.nan, dtype=np.float64)
 
             next_state = np.array(plant_rk4(state, u_cmd)).flatten()
             a_prev = float(u_cmd[0])
@@ -496,6 +538,7 @@ def _run_loop(
                 g_vis=g_vis,
                 bspline_ctrl=ctrl_pts.astype(np.float32),
                 sfc_corners=sfc_corners.astype(np.float32),
+                contingency_preds=X_b_log.astype(np.float32),
             )
 
             if save_path is not None and save_every > 0 and (k + 1) % save_every == 0:
