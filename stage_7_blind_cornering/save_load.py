@@ -112,6 +112,7 @@ def save_checkpoint(
         "g_vis": logs["g_vis"][:n_completed],
         "bspline_ctrl": logs["bspline_ctrl"][:n_completed],
         "sfc_corners": logs["sfc_corners"][:n_completed],
+        "sfc_tail_corners": logs["sfc_tail_corners"][:n_completed],
         "contingency_preds": logs["contingency_preds"][:n_completed],
         # Exact runner, occupancy grid & warm-start resume state
         "rs_a_prev": np.array(resume_state["a_prev"], dtype=np.float64),
@@ -194,7 +195,12 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "sfc_corners": (
                 np.array(d["sfc_corners"])
                 if "sfc_corners" in d
-                else np.zeros((n_completed, cfg.horizon, 4, 2), dtype=np.float32)
+                else np.full((n_completed, cfg.horizon, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
+            ),
+            "sfc_tail_corners": (
+                np.array(d["sfc_tail_corners"])
+                if "sfc_tail_corners" in d
+                else np.full((n_completed, cfg.contingency_knots, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
             ),
             "contingency_preds": (
                 np.array(d["contingency_preds"])
@@ -242,7 +248,7 @@ class LiveSimBuffer:
         "failsafe_mode", "converged",
         "lidar_origins", "lidar_angles", "lidar_ranges", "lidar_hits",
         "mapped_free_area", "mapped_occ_area",
-        "vcap_0", "g_vis", "bspline_ctrl", "sfc_corners", "contingency_preds",
+        "vcap_0", "g_vis", "bspline_ctrl", "sfc_corners", "sfc_tail_corners", "contingency_preds",
     )
 
     def __init__(
@@ -300,7 +306,8 @@ class LiveSimBuffer:
         self.vcap_0 = np.full(n_steps, cfg.max_speed, dtype=np.float64)
         self.g_vis = np.zeros((n_steps, 2), dtype=np.float64)
         self.bspline_ctrl = np.zeros((n_steps, 2, cfg.bspline_n_ctrl), dtype=np.float32)
-        self.sfc_corners = np.zeros((n_steps, cfg.horizon, 4, 2), dtype=np.float32)
+        self.sfc_corners = np.full((n_steps, cfg.horizon, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
+        self.sfc_tail_corners = np.full((n_steps, cfg.contingency_knots, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
         self.contingency_preds = np.full((n_steps, 5, cfg.contingency_knots + 1), np.nan, dtype=np.float32)
 
         self.n_completed: int = 0
@@ -315,7 +322,12 @@ class LiveSimBuffer:
             self.states[: n_completed + 1] = logs["states"][: n_completed + 1]
             for name in self._STEP_FIELDS:
                 if name in logs:
-                    getattr(self, name)[:n_completed] = logs[name][:n_completed]
+                    dst = getattr(self, name)
+                    src = logs[name][:n_completed]
+                    if name in ("sfc_corners", "sfc_tail_corners") and src.ndim == 4 and src.shape[2] < dst.shape[2]:
+                        dst[:n_completed, :, : src.shape[2], :] = src
+                    else:
+                        dst[:n_completed] = src
             self.n_completed = n_completed
 
     def record_step(self, k: int, next_state: np.ndarray, **fields_k) -> None:

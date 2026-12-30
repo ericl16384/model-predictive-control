@@ -97,12 +97,14 @@ class CarConfig:
     bspline_smooth_iters: int = 0              # [-] temporarily disabled (0) to isolate SFC/control behavior
     bspline_smooth_omega: float = 0.45         # [-] under-relaxation factor for biharmonic update
 
-    # Stage 7: Per-Knot Safe Flight Corridors (Oriented Rectangles, K_max = 4)
+    # Stage 7: Per-Knot Safe Flight Corridors (Polygon Decomp or Oriented Rectangles)
     use_sfcs: bool = False                     # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
-    sfc_expansion_mode: str = "three_phase"    # "three_phase" (core -> lateral -> remaining long) or "alternating"
+    sfc_expansion_mode: str = "polygon_decomp" # "polygon_decomp" (spline-indexed tangent clipping), "three_phase", or "alternating"
+    sfc_station_ds: float = 5.0                # [m] arc-length spacing between spline-indexed SFC station segments
+    sfc_poly_long_pad: float = 8.0             # [m] longitudinal bbox pad ahead/behind each station segment before clipping
     sfc_core_fwd_pad: float = 1.0              # [m] extra forward buffer beyond front_reach + 0.5*res in Phase 1
     sfc_core_back_pad: float = 0.5             # [m] extra backward buffer beyond back_reach + 0.5*res in Phase 1
-    sfc_k_max: int = 4                         # [-] fixed half-space count per knot (padded)
+    sfc_k_max: int = 8                         # [-] fixed half-space count per knot (padded)
     sfc_max_lat: float = 12.0                  # [m] max lateral expansion per side from seed
     sfc_long_fwd_margin: float = 20.0          # [m] extra buffer beyond footprint + cushion + 1-tick travel
     sfc_max_long_back: float = 5.0             # [m] max backward expansion from seed
@@ -260,6 +262,11 @@ def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list
         "sfc": [
             ("No SFC", {"use_sfcs": False}),
             ("With SFC", {"use_sfcs": True}),
+        ],
+        "sfc_poly": [
+            ("Polygon SFC", {"use_sfcs": True, "sfc_expansion_mode": "polygon_decomp"}),
+            ("Rect SFC (3-phase)", {"use_sfcs": True, "sfc_expansion_mode": "three_phase"}),
+            ("No SFC", {"use_sfcs": False}),
         ],
         "sfc_algo": [
             ("Old SFC", {"use_sfcs": True, "sfc_expansion_mode": "alternating"}),

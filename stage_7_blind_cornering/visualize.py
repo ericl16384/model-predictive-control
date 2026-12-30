@@ -97,6 +97,33 @@ def _checkpoint_to_source_dict(ckpt: dict) -> dict:
     return out
 
 
+def _dedup_sfc_polygons(
+    corners_frame: np.ndarray | None,
+    exclude_keys: set | None = None,
+    stride: int = 1,
+) -> tuple[list[np.ndarray], set]:
+    """
+    Strips NaN padding and deduplicates SFC polygons within a single frame so shared
+    spline-indexed polygons are drawn once without stacking alpha.
+    """
+    unique: list[np.ndarray] = []
+    keys: set = set()
+    if corners_frame is None or corners_frame.ndim != 3:
+        return unique, keys
+    excl = exclude_keys if exclude_keys is not None else set()
+    for poly in corners_frame[::stride]:
+        valid = np.all(np.isfinite(poly), axis=1)
+        pts = poly[valid]
+        if pts.shape[0] < 3 or np.allclose(pts, 0.0):
+            continue
+        key = tuple(np.round(pts, 3).ravel().tolist())
+        if key in keys or key in excl:
+            continue
+        keys.add(key)
+        unique.append(pts)
+    return unique, keys
+
+
 def _read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: int) -> dict:
     """Reads live or static simulation arrays cleanly behind a single interface."""
     if isinstance(source, LiveSimBuffer):
@@ -130,6 +157,7 @@ def _read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: i
             "g_vis": getattr(source, "g_vis", np.zeros((len(solve_ms), 2))),
             "bspline_ctrl": getattr(source, "bspline_ctrl", None),
             "sfc_corners": getattr(source, "sfc_corners", None),
+            "sfc_tail_corners": getattr(source, "sfc_tail_corners", None),
             "contingency_preds": getattr(source, "contingency_preds", None),
         }
     solve_ms = source["solve_times_ms"]
@@ -161,6 +189,7 @@ def _read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: i
         "g_vis": source.get("g_vis", np.zeros((len(solve_ms), 2))),
         "bspline_ctrl": source.get("bspline_ctrl", None),
         "sfc_corners": source.get("sfc_corners", None),
+        "sfc_tail_corners": source.get("sfc_tail_corners", None),
         "contingency_preds": source.get("contingency_preds", None),
     }
 
@@ -354,7 +383,17 @@ def animate_results(
             ax_map.add_patch(op)
             obstacle_patches.append(op)
 
-    # Stage 7: Per-knot oriented-rectangle Safe Flight Corridors (SFCs)
+    # Stage 7: Safe Flight Corridors (horizon + fainter contingency tail)
+    sfc_tail_polys = PolyCollection(
+        [],
+        facecolors=(0.61, 0.35, 0.71, 0.04),
+        edgecolors=(0.61, 0.35, 0.71, 0.24),
+        linewidths=0.6,
+        linestyle="--",
+        zorder=3.1,
+        label="SFC tail",
+    )
+    ax_map.add_collection(sfc_tail_polys)
     sfc_polys = PolyCollection(
         [],
         facecolors=(0.09, 0.75, 0.81, 0.06),
@@ -517,6 +556,7 @@ def animate_results(
         map_artists.append(cap_wall_line)
     map_artists.extend(obstacle_patches)
     map_artists.extend([
+        sfc_tail_polys,
         sfc_polys,
         vis_grad_line,
         trail_line,
@@ -646,6 +686,7 @@ def animate_results(
             g_vis_arr = getattr(source, "g_vis", np.zeros((len(solve_ms), 2)))
             bspline_ctrl_arr = getattr(source, "bspline_ctrl", None)
             sfc_corners_arr = getattr(source, "sfc_corners", None)
+            sfc_tail_corners_arr = getattr(source, "sfc_tail_corners", None)
             contingency_preds_arr = getattr(source, "contingency_preds", None)
         else:
             n_ready, done, err = n_total, True, None
@@ -673,6 +714,7 @@ def animate_results(
             g_vis_arr = source.get("g_vis", np.zeros((len(solve_ms), 2)))
             bspline_ctrl_arr = source.get("bspline_ctrl", None)
             sfc_corners_arr = source.get("sfc_corners", None)
+            sfc_tail_corners_arr = source.get("sfc_tail_corners", None)
             contingency_preds_arr = source.get("contingency_preds", None)
 
         if n_ready == 0:
@@ -728,13 +770,19 @@ def animate_results(
         xr, yr = ref_proj[frame]
         a_long_f = controls[frame, 0]
 
-        # Stage 7 map overlays: SFC rectangles, local min-curvature B-spline, visibility gradient
+        # Stage 7 map overlays: deduplicated SFC polygons (horizon + fainter tail), local B-spline, vis grad
+        sfc_stride = 1 if cfg.sfc_expansion_mode == "polygon_decomp" else 2
+        hz_keys: set = set()
         if sfc_corners_arr is not None and sfc_corners_arr.shape[0] > frame:
-            # Show every 2nd knot's SFC to keep visual clutter low while displaying the full corridor
-            sfc_f = sfc_corners_arr[frame, ::2]
-            sfc_polys.set_verts(sfc_f)
+            hz_verts, hz_keys = _dedup_sfc_polygons(sfc_corners_arr[frame], stride=sfc_stride)
+            sfc_polys.set_verts(hz_verts)
         else:
             sfc_polys.set_verts([])
+        if sfc_tail_corners_arr is not None and sfc_tail_corners_arr.shape[0] > frame:
+            tl_verts, _ = _dedup_sfc_polygons(sfc_tail_corners_arr[frame], exclude_keys=hz_keys, stride=1)
+            sfc_tail_polys.set_verts(tl_verts)
+        else:
+            sfc_tail_polys.set_verts([])
 
         if bspline_ctrl_arr is not None and bspline_ctrl_arr.shape[0] > frame:
             ctrl_f = bspline_ctrl_arr[frame].astype(np.float64)
@@ -991,6 +1039,11 @@ def animate_comparison(
             ax_map_overlay.add_patch(op)
             ov_static_walls.append(op)
 
+    ov_sfc_tail_polys = PolyCollection(
+        [], facecolors=(0.61, 0.35, 0.71, 0.04), edgecolors=(0.61, 0.35, 0.71, 0.24),
+        linewidths=0.6, linestyle="--", zorder=3.1,
+    )
+    ax_map_overlay.add_collection(ov_sfc_tail_polys)
     ov_sfc_polys = PolyCollection(
         [], facecolors=(0.09, 0.75, 0.81, 0.06), edgecolors=(0.05, 0.55, 0.65, 0.35),
         linewidths=0.7, zorder=3.2,
@@ -1075,6 +1128,11 @@ def animate_comparison(
                 ax_t.add_patch(op)
                 t_statics.append(op)
 
+        t_sfc_tail = PolyCollection(
+            [], facecolors=(0.61, 0.35, 0.71, 0.04), edgecolors=(0.61, 0.35, 0.71, 0.24),
+            linewidths=0.5, linestyle="--", zorder=3.1,
+        )
+        ax_t.add_collection(t_sfc_tail)
         t_sfc = PolyCollection(
             [], facecolors=(0.09, 0.75, 0.81, 0.06), edgecolors=(0.05, 0.55, 0.65, 0.35),
             linewidths=0.6, zorder=3.2,
@@ -1109,12 +1167,12 @@ def animate_comparison(
         ax_t.tick_params(labelsize=6.5)
 
         t_artists = [
-            t_occ, *t_statics, t_sfc, t_center, t_vis_grad, t_trail, t_bspline, t_proj,
+            t_occ, *t_statics, t_sfc_tail, t_sfc, t_center, t_vis_grad, t_trail, t_bspline, t_proj,
             t_hz_dots, t_hz_hue, t_hz_other, t_hz_accel, t_hz_brake, t_tail, t_fs_trail,
             t_car, *t_circles, t_lidar,
         ]
         tile_bundle.append({
-            "occ": t_occ, "sfc": t_sfc, "vis_grad": t_vis_grad, "trail": t_trail,
+            "occ": t_occ, "sfc_tail": t_sfc_tail, "sfc": t_sfc, "vis_grad": t_vis_grad, "trail": t_trail,
             "bspline": t_bspline, "proj": t_proj, "hz_dots": t_hz_dots, "hz_hue": t_hz_hue,
             "hz_other": t_hz_other, "hz_accel": t_hz_accel, "hz_brake": t_hz_brake,
             "tail": t_tail, "fs_trail": t_fs_trail, "car": t_car, "circles": t_circles,
@@ -1206,7 +1264,7 @@ def animate_comparison(
     prof_legend.set_zorder(6.0)
 
     overlay_artists = [
-        ov_occ_img, *ov_static_walls, ov_sfc_polys, ov_center_line, ov_vis_grad,
+        ov_occ_img, *ov_static_walls, ov_sfc_tail_polys, ov_sfc_polys, ov_center_line, ov_vis_grad,
         ov_bspline_line, ov_proj_link, ov_lidar_hits, *ov_circle_patches,
         ov_hz_other, ov_hz_accel, ov_hz_brake,
         *ov_trails, *ov_fs_trails, *ov_hz_dots, *ov_hz_hue, *ov_tail_lines, *ov_car_patches,
@@ -1469,10 +1527,18 @@ def animate_comparison(
                     play["ov_grid_car"] = foc
                     play["ov_grid_frame"] = frame_f
 
+                sfc_stride_f = 1 if cfgs[foc].sfc_expansion_mode == "polygon_decomp" else 2
+                hz_keys_f: set = set()
                 if df["sfc_corners"] is not None and df["sfc_corners"].shape[0] > frame_f:
-                    ov_sfc_polys.set_verts(df["sfc_corners"][frame_f, ::2])
+                    hz_v, hz_keys_f = _dedup_sfc_polygons(df["sfc_corners"][frame_f], stride=sfc_stride_f)
+                    ov_sfc_polys.set_verts(hz_v)
                 else:
                     ov_sfc_polys.set_verts([])
+                if df["sfc_tail_corners"] is not None and df["sfc_tail_corners"].shape[0] > frame_f:
+                    tl_v, _ = _dedup_sfc_polygons(df["sfc_tail_corners"][frame_f], exclude_keys=hz_keys_f, stride=1)
+                    ov_sfc_tail_polys.set_verts(tl_v)
+                else:
+                    ov_sfc_tail_polys.set_verts([])
 
                 if df["bspline_ctrl"] is not None and df["bspline_ctrl"].shape[0] > frame_f:
                     ctrl_f = df["bspline_ctrl"][frame_f].astype(np.float64)
@@ -1549,10 +1615,18 @@ def animate_comparison(
                 if sync_grid_for(i, fi, d):
                     tb["occ"].set_data(vis_grids[i].to_rgb())
 
+                sfc_stride_i = 1 if cfgs[i].sfc_expansion_mode == "polygon_decomp" else 2
+                hz_keys_i: set = set()
                 if d["sfc_corners"] is not None and d["sfc_corners"].shape[0] > fi:
-                    tb["sfc"].set_verts(d["sfc_corners"][fi, ::2])
+                    hz_v, hz_keys_i = _dedup_sfc_polygons(d["sfc_corners"][fi], stride=sfc_stride_i)
+                    tb["sfc"].set_verts(hz_v)
                 else:
                     tb["sfc"].set_verts([])
+                if d["sfc_tail_corners"] is not None and d["sfc_tail_corners"].shape[0] > fi:
+                    tl_v, _ = _dedup_sfc_polygons(d["sfc_tail_corners"][fi], exclude_keys=hz_keys_i, stride=1)
+                    tb["sfc_tail"].set_verts(tl_v)
+                else:
+                    tb["sfc_tail"].set_verts([])
 
                 if d["bspline_ctrl"] is not None and d["bspline_ctrl"].shape[0] > fi:
                     ctrl_i = d["bspline_ctrl"][fi].astype(np.float64)
@@ -1721,7 +1795,7 @@ if __name__ == "__main__":
     parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
     parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "sfc_algo", "smooth", "wall", "vis", "tail"], default=None, help="Run a live multi-car A/B comparison preset")
+    parser.add_argument("--compare-preset", choices=["sfc", "sfc_poly", "sfc_algo", "smooth", "wall", "vis", "tail"], default=None, help="Run a live multi-car A/B comparison preset")
     parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
     parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
     parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")

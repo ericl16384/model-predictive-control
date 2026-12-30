@@ -981,7 +981,7 @@ def extract_oriented_rectangle_sfcs(
     sfc_Ax = np.zeros((K_max, N), dtype=np.float64)
     sfc_Ay = np.zeros((K_max, N), dtype=np.float64)
     sfc_b = np.full((K_max, N), 100.0, dtype=np.float64)  # inactive padded faces: 0*x + 0*y <= 100
-    sfc_corners = np.zeros((N, 4, 2), dtype=np.float64)
+    sfc_corners = np.full((N, K_max, 2), np.nan, dtype=np.float64)
 
     res = occ_grid.res
     half_cell = 0.5 * res
@@ -1170,8 +1170,8 @@ def extract_oriented_rectangle_sfcs(
             [u_hi, v_hi],
             [u_lo, v_hi],
         ], dtype=np.float64)
-        sfc_corners[k, :, 0] = sx + corners_local[:, 0] * tx + corners_local[:, 1] * nx
-        sfc_corners[k, :, 1] = sy + corners_local[:, 0] * ty + corners_local[:, 1] * ny
+        sfc_corners[k, :4, 0] = sx + corners_local[:, 0] * tx + corners_local[:, 1] * nx
+        sfc_corners[k, :4, 1] = sy + corners_local[:, 0] * ty + corners_local[:, 1] * ny
 
         # Inset all 4 faces by 3-circle radius + wall_hard_pad + half-cell
         u_hi_in = u_hi - pad_with_cell
@@ -1192,6 +1192,415 @@ def extract_oriented_rectangle_sfcs(
         sfc_Ax[1, k], sfc_Ay[1, k], sfc_b[1, k] = -tx, -ty, -(sx * tx + sy * ty) - u_lo_in
         sfc_Ax[2, k], sfc_Ay[2, k], sfc_b[2, k] = nx, ny, sx * nx + sy * ny + v_hi_in
         sfc_Ax[3, k], sfc_Ay[3, k], sfc_b[3, k] = -nx, -ny, -(sx * nx + sy * ny) - v_lo_in
+
+    return sfc_Ax, sfc_Ay, sfc_b, sfc_corners
+
+
+def _clip_convex_polygon_halfspace(
+    verts: np.ndarray,
+    ax: float,
+    ay: float,
+    b: float,
+    eps: float = 1e-9,
+) -> np.ndarray:
+    """Sutherland-Hodgman clip of a CCW convex polygon (V, 2) against ax*x + ay*y <= b."""
+    n = verts.shape[0]
+    if n == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    vals = verts[:, 0] * ax + verts[:, 1] * ay - b
+    if np.all(vals <= eps):
+        return verts
+    if np.all(vals >= -eps):
+        return np.empty((0, 2), dtype=np.float64)
+
+    out = []
+    for i in range(n):
+        j = (i + 1) % n
+        pi, pj = verts[i], verts[j]
+        vi, vj = float(vals[i]), float(vals[j])
+        in_i = vi <= eps
+        in_j = vj <= eps
+        if in_i:
+            out.append(pi)
+        if in_i != in_j:
+            denom = vi - vj
+            if abs(denom) > 1e-12:
+                t = vi / denom
+                t = float(np.clip(t, 0.0, 1.0))
+                out.append(pi + t * (pj - pi))
+
+    if len(out) < 3:
+        return np.empty((0, 2), dtype=np.float64)
+
+    # Remove consecutive near-duplicate vertices
+    cleaned = [out[0]]
+    for pt in out[1:]:
+        if np.hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > 1e-7:
+            cleaned.append(pt)
+    if len(cleaned) >= 2 and np.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= 1e-7:
+        cleaned.pop()
+    if len(cleaned) < 3:
+        return np.empty((0, 2), dtype=np.float64)
+    return np.asarray(cleaned, dtype=np.float64)
+
+
+def _prune_convex_polygon_vertices(verts: np.ndarray, k_max: int) -> np.ndarray:
+    """
+    Reduces a CCW convex polygon to at most `k_max` vertices by iteratively removing the
+    vertex whose deletion discards the smallest triangle area. Because the resulting edge
+    is a chord of a convex polygon, the result is a strict inner convex subset.
+    """
+    cur = np.asarray(verts, dtype=np.float64)
+    while cur.shape[0] > k_max:
+        n = cur.shape[0]
+        prev_v = np.roll(cur, 1, axis=0)
+        next_v = np.roll(cur, -1, axis=0)
+        d1 = cur - prev_v
+        d2 = next_v - prev_v
+        areas = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
+        drop_idx = int(np.argmin(areas))
+        cur = np.delete(cur, drop_idx, axis=0)
+    return cur
+
+
+def _nudge_point_laterally_to_free(
+    pt: np.ndarray,
+    nx: float,
+    ny: float,
+    occ_grid: OccupancyGrid,
+    max_lat: float,
+    pad_pref: float,
+) -> tuple[np.ndarray, bool]:
+    """
+    If `pt` is not in confirmed FREE space, probes strictly along the lateral normal
+    `+-(nx, ny)` to find the nearest confirmed FREE point (preferring a spot where
+    `pt +- 0.5*pad_pref` is also FREE if available).
+    """
+    p_arr = np.asarray(pt, dtype=np.float64)
+    if bool(occ_grid.is_free(np.array([p_arr[0]]), np.array([p_arr[1]]))[0]):
+        return p_arr, True
+
+    step = 0.5 * occ_grid.res
+    n_steps = int(np.floor(max_lat / step))
+    if n_steps <= 0:
+        return p_arr, False
+
+    offs = np.arange(1, n_steps + 1, dtype=np.float64) * step
+    half_pad = 0.5 * pad_pref
+
+    first_free = None
+    for d in offs:
+        for sign in (1.0, -1.0):
+            cand_x = p_arr[0] + sign * d * nx
+            cand_y = p_arr[1] + sign * d * ny
+            if bool(occ_grid.is_free(np.array([cand_x]), np.array([cand_y]))[0]):
+                if first_free is None:
+                    first_free = np.array([cand_x, cand_y], dtype=np.float64)
+                if half_pad <= 1e-6:
+                    return first_free, True
+                l_ok = bool(occ_grid.is_free(np.array([cand_x + half_pad * nx]), np.array([cand_y + half_pad * ny]))[0])
+                r_ok = bool(occ_grid.is_free(np.array([cand_x - half_pad * nx]), np.array([cand_y - half_pad * ny]))[0])
+                if l_ok and r_ok:
+                    return np.array([cand_x, cand_y], dtype=np.float64), True
+
+    if first_free is not None:
+        return first_free, True
+    return p_arr, False
+
+
+def extract_spline_indexed_polygon_sfcs(
+    ctrl_pts: np.ndarray,
+    s_start_loc: float,
+    s_end_loc: float,
+    occ_grid: OccupancyGrid,
+    cfg: SimConfig,
+) -> list[dict]:
+    """
+    Extracts a shared spline-indexed sequence of convex polygons (<= `cfg.sfc_k_max` faces)
+    using iterative tangent half-space clipping (DecompUtil / Liu et al. style) seeded on
+    consecutive spline segments spaced by `cfg.sfc_station_ds`.
+
+    Each returned dict contains:
+      - `s_mid`: float local arc-length midpoint of the station segment
+      - `Ax`, `Ay`, `b`: (K_max,) world-frame inset half-space arrays (`Ax*x + Ay*y <= b`)
+      - `n_faces`: int active face count
+      - `verts`: (K_max, 2) world-frame CCW outer polygon vertices (NaN-padded) for visualization
+    """
+    L_loc = cfg.bspline_active_length
+    s0_all = float(np.clip(s_start_loc, 0.0, L_loc))
+    s1_all = float(np.clip(s_end_loc, s0_all + 0.5, L_loc))
+    if s1_all <= s0_all + 1e-6:
+        s0_all = max(0.0, L_loc - 1.0)
+        s1_all = L_loc
+
+    ds_station = max(1.0, float(cfg.sfc_station_ds))
+    n_segs = max(1, int(np.ceil((s1_all - s0_all) / ds_station)))
+    s_edges = np.linspace(s0_all, s1_all, n_segs + 1)
+
+    pos_edges, dpos_edges, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_edges / cfg.bspline_ctrl_ds)
+
+    res = occ_grid.res
+    half_cell = 0.5 * res
+    pad_total = cfg.circle_radius + cfg.wall_hard_pad
+    pad_with_cell = pad_total + half_cell
+    max_lat = float(cfg.sfc_max_lat)
+    long_pad = float(cfg.sfc_poly_long_pad)
+    K_max = int(cfg.sfc_k_max)
+
+    lo_grid = occ_grid.log_odds
+    free_thresh = cfg.log_odds_free_thresh
+    occ_thresh = cfg.log_odds_occ_thresh
+
+    poly_seq: list[dict] = []
+    for m in range(n_segs):
+        p0 = pos_edges[:, m].astype(np.float64).copy()
+        p1 = pos_edges[:, m + 1].astype(np.float64).copy()
+        seg_vec = p1 - p0
+        seg_len = float(np.hypot(seg_vec[0], seg_vec[1]))
+        if seg_len > 1e-6:
+            tx, ty = seg_vec[0] / seg_len, seg_vec[1] / seg_len
+        else:
+            d0 = dpos_edges[:, m]
+            dn = float(np.hypot(d0[0], d0[1])) + 1e-12
+            tx, ty = float(d0[0] / dn), float(d0[1] / dn)
+        nx, ny = -ty, tx
+
+        # Nudge station endpoints strictly laterally into confirmed FREE space if blocked
+        p0, free0 = _nudge_point_laterally_to_free(p0, nx, ny, occ_grid, max_lat, pad_total)
+        p1, free1 = _nudge_point_laterally_to_free(p1, nx, ny, occ_grid, max_lat, pad_total)
+
+        # Handle segments inside / straddling the UNKNOWN frontier
+        if free0:
+            use_free_only = True
+            if not free1:
+                dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
+                ts = np.linspace(0.0, 1.0, n_chk)
+                mx = p0[0] + ts * (p1[0] - p0[0])
+                my = p0[1] + ts * (p1[1] - p0[1])
+                ok = occ_grid.is_free(mx, my)
+                if not np.all(ok):
+                    first_bad = int(np.argmax(~ok))
+                    last_good = max(0, first_bad - 1)
+                    p1 = np.array([mx[last_good], my[last_good]], dtype=np.float64)
+        elif free1:
+            use_free_only = True
+            dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+            n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
+            ts = np.linspace(0.0, 1.0, n_chk)
+            mx = p0[0] + ts * (p1[0] - p0[0])
+            my = p0[1] + ts * (p1[1] - p0[1])
+            ok = occ_grid.is_free(mx, my)
+            first_good = int(np.argmax(ok))
+            p0 = np.array([mx[first_good], my[first_good]], dtype=np.float64)
+        else:
+            use_free_only = False
+
+        if use_free_only:
+            eff_max_lat = max_lat
+            eff_long_pad = long_pad
+        else:
+            eff_max_lat = min(max_lat, 5.0)
+            eff_long_pad = min(long_pad, 5.0)
+
+        c = 0.5 * (p0 + p1)
+        seg_vec = p1 - p0
+        seg_len = float(np.hypot(seg_vec[0], seg_vec[1]))
+        h = 0.5 * seg_len
+        if seg_len > 1e-6:
+            tx, ty = seg_vec[0] / seg_len, seg_vec[1] / seg_len
+            nx, ny = -ty, tx
+
+        u_lo = -(h + eff_long_pad)
+        u_hi = h + eff_long_pad
+        v_lo = -eff_max_lat
+        v_hi = eff_max_lat
+
+        # World AABB enclosing the rotated local bounding box
+        half_w_x = abs(tx) * (h + eff_long_pad) + abs(nx) * eff_max_lat + res
+        half_w_y = abs(ty) * (h + eff_long_pad) + abs(ny) * eff_max_lat + res
+        ix0 = max(0, int(np.floor((c[0] - half_w_x - occ_grid.x_min) / res)))
+        ix1 = min(occ_grid.width - 1, int(np.floor((c[0] + half_w_x - occ_grid.x_min) / res)))
+        iy0 = max(0, int(np.floor((c[1] - half_w_y - occ_grid.y_min) / res)))
+        iy1 = min(occ_grid.height - 1, int(np.floor((c[1] + half_w_y - occ_grid.y_min) / res)))
+
+        if ix0 <= ix1 and iy0 <= iy1:
+            sub = lo_grid[iy0 : iy1 + 1, ix0 : ix1 + 1]
+            blk_mask = (sub > free_thresh) if use_free_only else (sub >= occ_thresh)
+            by_idx, bx_idx = np.nonzero(blk_mask)
+            if bx_idx.size > 0:
+                wx = occ_grid.x_min + (ix0 + bx_idx + 0.5) * res - c[0]
+                wy = occ_grid.y_min + (iy0 + by_idx + 0.5) * res - c[1]
+                u_blk = wx * tx + wy * ty
+                v_blk = wx * nx + wy * ny
+                in_box = (u_blk >= u_lo) & (u_blk <= u_hi) & (v_blk >= v_lo) & (v_blk <= v_hi)
+                u_blk = u_blk[in_box]
+                v_blk = v_blk[in_box]
+            else:
+                u_blk = np.empty(0, dtype=np.float64)
+                v_blk = np.empty(0, dtype=np.float64)
+        else:
+            u_blk = np.empty(0, dtype=np.float64)
+            v_blk = np.empty(0, dtype=np.float64)
+
+        # Initial local CCW bounding box around seed segment [-h, +h] x {0}
+        verts_loc = np.array([
+            [u_lo, v_lo],
+            [u_hi, v_lo],
+            [u_hi, v_hi],
+            [u_lo, v_hi],
+        ], dtype=np.float64)
+
+        # Iterative tangent half-space clipping (DecompUtil / Liu et al. style)
+        max_clip_iters = 32
+        for _ in range(max_clip_iters):
+            if u_blk.size == 0:
+                break
+            u_seg = np.clip(u_blk, -h, h)
+            du = u_blk - u_seg
+            dv = v_blk
+            d2 = du * du + dv * dv
+            idx = int(np.argmin(d2))
+            if d2[idx] < 1e-10:
+                keep = np.ones(u_blk.size, dtype=bool)
+                keep[idx] = False
+                u_blk = u_blk[keep]
+                v_blk = v_blk[keep]
+                continue
+            dist = float(np.sqrt(d2[idx]))
+            ax_l = float(du[idx] / dist)
+            ay_l = float(dv[idx] / dist)
+            b_l = float(ax_l * u_blk[idx] + ay_l * v_blk[idx])
+
+            clipped = _clip_convex_polygon_halfspace(verts_loc, ax_l, ay_l, b_l)
+            if clipped.shape[0] < 3:
+                verts_loc = np.empty((0, 2), dtype=np.float64)
+                break
+            verts_loc = clipped
+
+            keep = (ax_l * u_blk + ay_l * v_blk) < (b_l - 1e-6)
+            u_blk = u_blk[keep]
+            v_blk = v_blk[keep]
+
+        if verts_loc.shape[0] < 3:
+            verts_loc = np.array([
+                [-half_cell, -half_cell],
+                [half_cell, -half_cell],
+                [half_cell, half_cell],
+                [-half_cell, half_cell],
+            ], dtype=np.float64)
+
+        # Inner-subset vertex pruning to enforce <= K_max faces without obstacle leakage
+        verts_loc = _prune_convex_polygon_vertices(verts_loc, K_max)
+
+        # Ensure CCW winding order via signed area
+        xs_l, ys_l = verts_loc[:, 0], verts_loc[:, 1]
+        signed_area2 = float(np.sum(xs_l * np.roll(ys_l, -1) - np.roll(xs_l, -1) * ys_l))
+        if signed_area2 < 0.0:
+            verts_loc = verts_loc[::-1].copy()
+
+        # Transform CCW vertices to world coordinates
+        verts_w = np.empty_like(verts_loc)
+        verts_w[:, 0] = c[0] + verts_loc[:, 0] * tx + verts_loc[:, 1] * nx
+        verts_w[:, 1] = c[1] + verts_loc[:, 0] * ty + verts_loc[:, 1] * ny
+
+        # Convert CCW edges into inset world-frame outward half-spaces: a_i^T p <= b_i
+        centroid = np.mean(verts_w, axis=0)
+        Ax = np.zeros(K_max, dtype=np.float64)
+        Ay = np.zeros(K_max, dtype=np.float64)
+        b = np.full(K_max, 100.0, dtype=np.float64)
+        n_v = verts_w.shape[0]
+        n_faces = 0
+        for i in range(n_v):
+            if n_faces >= K_max:
+                break
+            v0 = verts_w[i]
+            v1 = verts_w[(i + 1) % n_v]
+            ex = float(v1[0] - v0[0])
+            ey = float(v1[1] - v0[1])
+            el = float(np.hypot(ex, ey))
+            if el < 1e-9:
+                continue
+            # Right-hand outward normal for CCW edge
+            ax = ey / el
+            ay = -ex / el
+            b_raw = ax * float(v0[0]) + ay * float(v0[1])
+            if ax * float(centroid[0]) + ay * float(centroid[1]) > b_raw:
+                ax = -ax
+                ay = -ay
+                b_raw = -b_raw
+            Ax[n_faces] = ax
+            Ay[n_faces] = ay
+            b[n_faces] = b_raw - pad_with_cell
+            n_faces += 1
+
+        verts_padded = np.full((K_max, 2), np.nan, dtype=np.float64)
+        verts_padded[:n_v] = verts_w
+
+        poly_seq.append({
+            "s_mid": float(0.5 * (s_edges[m] + s_edges[m + 1])),
+            "Ax": Ax,
+            "Ay": Ay,
+            "b": b,
+            "n_faces": n_faces,
+            "verts": verts_padded,
+        })
+
+    return poly_seq
+
+
+def assign_knots_to_sfcs(
+    seed_xy: np.ndarray,
+    seed_s: np.ndarray,
+    poly_seq: list[dict],
+    cfg: SimConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Assigns each knot seed `(seed_xy[k], seed_s[k])` to the best-fitting convex polygon
+    from the shared spline-indexed sequence `poly_seq` (maximizing minimum inset face
+    margin among nearby stations).
+    """
+    N = seed_xy.shape[0]
+    K_max = int(cfg.sfc_k_max)
+    sfc_Ax = np.zeros((K_max, N), dtype=np.float64)
+    sfc_Ay = np.zeros((K_max, N), dtype=np.float64)
+    sfc_b = np.full((K_max, N), 100.0, dtype=np.float64)
+    sfc_corners = np.full((N, K_max, 2), np.nan, dtype=np.float64)
+
+    if not poly_seq:
+        return sfc_Ax, sfc_Ay, sfc_b, sfc_corners
+
+    s_mids = np.array([p["s_mid"] for p in poly_seq], dtype=np.float64)
+    win_s = max(15.0, 2.5 * float(cfg.sfc_station_ds))
+
+    for k in range(N):
+        px, py = float(seed_xy[k, 0]), float(seed_xy[k, 1])
+        sk = float(seed_s[k])
+        cand_idx = np.nonzero(np.abs(s_mids - sk) <= win_s)[0]
+        if cand_idx.size == 0:
+            cand_idx = np.arange(len(poly_seq))
+
+        best_key = None
+        best_idx = int(cand_idx[0])
+        for idx in cand_idx:
+            p = poly_seq[int(idx)]
+            nf = p["n_faces"]
+            if nf == 0:
+                min_margin = -1e9
+            else:
+                margins = p["b"][:nf] - (p["Ax"][:nf] * px + p["Ay"][:nf] * py)
+                min_margin = float(np.min(margins))
+            ds_dist = float(abs(p["s_mid"] - sk))
+            key = (min_margin, -ds_dist)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_idx = int(idx)
+
+        chosen = poly_seq[best_idx]
+        sfc_Ax[:, k] = chosen["Ax"]
+        sfc_Ay[:, k] = chosen["Ay"]
+        sfc_b[:, k] = chosen["b"]
+        sfc_corners[k] = chosen["verts"]
 
     return sfc_Ax, sfc_Ay, sfc_b, sfc_corners
 

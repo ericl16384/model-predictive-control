@@ -23,6 +23,7 @@ from save_load import LiveSimBuffer, SimEventLogger, default_event_log_path, loa
 from world import (
     LidarSensor,
     OccupancyGrid,
+    assign_knots_to_sfcs,
     build_local_bspline,
     build_track,
     build_wall_segments,
@@ -30,6 +31,7 @@ from world import (
     estimate_visibility_gradient,
     eval_uniform_cubic_bspline_2d,
     extract_oriented_rectangle_sfcs,
+    extract_spline_indexed_polygon_sfcs,
 )
 
 
@@ -391,44 +393,68 @@ def _run_loop(
                 seed_xy = pos_s.T
                 seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
 
+            sfc_tail_corners = np.full((cfg.contingency_knots, cfg.sfc_k_max, 2), np.nan, dtype=np.float64)
+            sfc_b_Ax = None
+            sfc_b_Ay = None
+            sfc_b_b = None
+
             if cfg.use_sfcs:
-                sfc_Ax, sfc_Ay, sfc_b, sfc_corners = extract_oriented_rectangle_sfcs(
-                    seed_xy, seed_headings, occ_grid, cfg
-                )
+                if cfg.use_contingency_tail:
+                    if (
+                        last_valid_X_b is not None
+                        and fail_count <= 1
+                        and last_valid_X_b.shape == (5, cfg.contingency_knots + 1)
+                    ):
+                        tail_seed_xy = last_valid_X_b[:2, 1:].T
+                        tail_seed_headings = last_valid_X_b[2, 1:]
+                        seg_d = np.hypot(np.diff(last_valid_X_b[0, :]), np.diff(last_valid_X_b[1, :]))
+                        s_tail = float(s_seed[-1]) + np.cumsum(seg_d)
+                    else:
+                        v_curr = max(float(last_valid_X[3, -1]) if last_valid_X is not None else float(state[3]), 0.0)
+                        a_dec = cfg.a_brake_safe
+                        s_tail = np.empty(cfg.contingency_knots, dtype=np.float64)
+                        s_acc = float(s_seed[-1])
+                        for j in range(cfg.contingency_knots):
+                            v_next = max(0.0, v_curr - a_dec * cfg.contingency_dt)
+                            s_acc += 0.5 * (v_curr + v_next) * cfg.contingency_dt
+                            s_tail[j] = s_acc
+                            v_curr = v_next
+                        pos_t, dpos_t, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_tail / cfg.bspline_ctrl_ds)
+                        tail_seed_xy = pos_t.T
+                        tail_seed_headings = np.arctan2(dpos_t[1], dpos_t[0])
+
+                if cfg.sfc_expansion_mode == "polygon_decomp":
+                    s_end_loc = (
+                        max(float(np.max(s_seed)), float(np.max(s_tail)) if cfg.use_contingency_tail else 0.0)
+                        + cfg.sfc_station_ds
+                    )
+                    poly_seq = extract_spline_indexed_polygon_sfcs(
+                        ctrl_pts,
+                        max(0.0, theta_loc0 - cfg.sfc_station_ds),
+                        s_end_loc,
+                        occ_grid,
+                        cfg,
+                    )
+                    sfc_Ax, sfc_Ay, sfc_b, sfc_corners = assign_knots_to_sfcs(
+                        seed_xy, s_seed, poly_seq, cfg
+                    )
+                    if cfg.use_contingency_tail:
+                        sfc_b_Ax, sfc_b_Ay, sfc_b_b, sfc_tail_corners = assign_knots_to_sfcs(
+                            tail_seed_xy, s_tail, poly_seq, cfg
+                        )
+                else:
+                    sfc_Ax, sfc_Ay, sfc_b, sfc_corners = extract_oriented_rectangle_sfcs(
+                        seed_xy, seed_headings, occ_grid, cfg
+                    )
+                    if cfg.use_contingency_tail:
+                        sfc_b_Ax, sfc_b_Ay, sfc_b_b, sfc_tail_corners = extract_oriented_rectangle_sfcs(
+                            tail_seed_xy, tail_seed_headings, occ_grid, cfg
+                        )
             else:
                 sfc_Ax = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
                 sfc_Ay = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
                 sfc_b = np.ones((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
-                sfc_corners = np.zeros((cfg.horizon, 4, 2), dtype=np.float64)
-
-            if cfg.use_contingency_tail and cfg.use_sfcs:
-                if (
-                    last_valid_X_b is not None
-                    and fail_count <= 1
-                    and last_valid_X_b.shape == (5, cfg.contingency_knots + 1)
-                ):
-                    tail_seed_xy = last_valid_X_b[:2, 1:].T
-                    tail_seed_headings = last_valid_X_b[2, 1:]
-                else:
-                    v_curr = max(float(last_valid_X[3, -1]) if last_valid_X is not None else float(state[3]), 0.0)
-                    a_dec = cfg.a_brake_safe
-                    s_tail = np.empty(cfg.contingency_knots, dtype=np.float64)
-                    s_acc = float(s_seed[-1])
-                    for j in range(cfg.contingency_knots):
-                        v_next = max(0.0, v_curr - a_dec * cfg.contingency_dt)
-                        s_acc += 0.5 * (v_curr + v_next) * cfg.contingency_dt
-                        s_tail[j] = s_acc
-                        v_curr = v_next
-                    pos_t, dpos_t, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_tail / cfg.bspline_ctrl_ds)
-                    tail_seed_xy = pos_t.T
-                    tail_seed_headings = np.arctan2(dpos_t[1], dpos_t[0])
-                sfc_b_Ax, sfc_b_Ay, sfc_b_b, _ = extract_oriented_rectangle_sfcs(
-                    tail_seed_xy, tail_seed_headings, occ_grid, cfg
-                )
-            else:
-                sfc_b_Ax = None
-                sfc_b_Ay = None
-                sfc_b_b = None
+                sfc_corners = np.full((cfg.horizon, cfg.sfc_k_max, 2), np.nan, dtype=np.float64)
             if cfg.use_vcap:
                 vcap_ctrl, vcap_0 = compute_kamm_vcap(ctrl_pts, theta_loc0, theta_frontier_loc, cfg)
             else:
@@ -557,6 +583,7 @@ def _run_loop(
                 g_vis=g_vis,
                 bspline_ctrl=ctrl_pts.astype(np.float32),
                 sfc_corners=sfc_corners.astype(np.float32),
+                sfc_tail_corners=sfc_tail_corners.astype(np.float32),
                 contingency_preds=X_b_log.astype(np.float32),
             )
 
