@@ -85,15 +85,16 @@ This section tracks completed milestones and outlines upcoming development stage
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking fixed path in CasADi/IPOPT.
 2. **Physics & Limits *(Done)*:** `delta` state, steering rate limits, Kamm's circle slack, power curve.
 3. **Cartesian MPCC *(Done)*:** Periodic cubic B-spline, progress maximization, footprint-offset corridor, speed-dependent cubic wall cushion.
-4. **Anti-ICS *(Done — Stress Tests Deferred to Stage 9)*:** Unified always-feasible solver, horizon-scaled exact-penalty slacks, 3-circle footprint, failsafe ladder, live blitted viz, atomic `.npz` save/resume.
+4. **Anti-ICS *(Done — Stress Tests Deferred to Stage 10)*:** Unified always-feasible solver, horizon-scaled exact-penalty slacks, 3-circle footprint, failsafe ladder, live blitted viz, atomic `.npz` save/resume.
 5. **LiDAR *(Done)*:** 270-ray LiDAR + raw clamped log-odds `OccupancyGrid`, footprint-wide frontier extraction, per-step scan checkpointing.
 6. **Wide Circuit, Asymmetric Splines, World Abstraction & Profiling *(Done)*:** Consolidated world/track/obstacle generation into `world.py`, asymmetric `hw_left`/`hw_right` splines, `wide_circuit` (~15 m width, 130 m straight with 1/3-down start, narrow spot, hairpin, optional circular obstacles), 4-panel telemetry with color-coded MPC/accel limits and stacked compute-time profiler.
 7. **Zero-Rebuild MPCC, Coarse Contingency Braking Tail, SFCs & Active Perception *(Done)*:** Geometric LiDAR wedge rasterization, native parametric `ca.bspline` (`opti.parameter(2, M)`, `M = 75`), embedded coarse contingency braking tail (`use_contingency_tail = True`, 10 knots at `0.6 s`), spline-indexed convex polygon SFCs via iterative tangent half-space clipping (`sfc_expansion_mode = "polygon_decomp"`, `K_max = 8`), deceleration-seeded `FAILSAFE_BRAKE` SFC fallback, terminal heading alignment bound (`e_psi_term_max`), physics-coupled delayed-shift active perception, immediate-flush simulation event text log (`SimEventLogger`), `WorldConfig`/`CarConfig`/`VisualConfig` split, multi-car Overlay benchmarking (`--compare-preset`, `--car`, `--compare`), consolidated `viz_components.py` architecture, clickable timeline scrubbing, and greyscale occupancy grid rendering.
-8. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic `FREE` $\cup$ `UNKNOWN` vs. pessimistic `FREE`-only) with $\beta$ suboptimality-ratio trigger ($C_{\text{opt}} < \beta \cdot C_{\text{safe}}$) and hysteresis, 2 Hz + hard validity-interrupt replanning (asynchronous/interruptible in the target architecture), $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$ where applicable. *(Revisit unknown-region spline smoothing here.)*
-9. **Forked Track-Maze, Planner Viz & Deferred Stress Tests:** Forked track-maze with promising dead ends, `matplotlib` rendering of D\* path + SFCs + $v_{\text{cap}}$, plus deferred failsafe ladder and exact-penalty horizon-scaling tests.
-10. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, tight recovery maneuvers.
-11. **Reverse Mode:** Cusp-splitting reverse mode (`[-v_rev, 0]`) for dead-end recovery.
-12. **Sim-to-Real Prep:** F1TENTH Gym, EKF/UKF state estimation, noisy LiDAR, traction-loss detection/handling, actuation latency calibration, non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark), and `acados` SQP-RTI port.
+8. **Deceptive Forked Track (`world.py`):** Update the track so there is an optimistically faster path that turns out to be longer—driving lap-2 exploration once Dual D\* Lite is added and causing the car to back up / turn around to terminate exploration of the first path once reverse mode is enabled.
+9. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic `FREE` $\cup$ `UNKNOWN` vs. pessimistic `FREE`-only) with $\beta$ suboptimality-ratio trigger ($C_{\text{opt}} < \beta \cdot C_{\text{safe}}$) and hysteresis, 2 Hz + hard validity-interrupt replanning (asynchronous/interruptible in the target architecture), $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$ where applicable. *(Revisit unknown-region spline smoothing here.)*
+10. **Forked Track-Maze, Planner Viz & Deferred Stress Tests:** Forked track-maze with promising dead ends, `matplotlib` rendering of D\* path + SFCs + $v_{\text{cap}}$, plus deferred failsafe ladder and exact-penalty horizon-scaling tests.
+11. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, tight recovery maneuvers.
+12. **Reverse Mode:** Cusp-splitting reverse mode (`[-v_rev, 0]`) for dead-end recovery.
+13. **Sim-to-Real Prep:** F1TENTH Gym, EKF/UKF state estimation, noisy LiDAR, traction-loss detection/handling, actuation latency calibration, non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark), and `acados` SQP-RTI port.
 
 ---
 
@@ -121,9 +122,6 @@ Open engineering tasks, investigations, and upgrades organized by implementation
 - **Active Perception Mathematical Grounding:** Investigate the mathematical grounding of `g_vis · (p_k - p_0)` (world-frame displacement vs. spline-local lateral offset) on curving blind corners.
 - **Initial Solver Step SFC Seeding:** Decide how SFC seeds should be placed on the initial solver step when no prior path has been generated yet.
 - **SFC Kinematics & Lateral-First Expansion:** Ground `sfc_long_fwd_margin` in vehicle kinematics (replacing the `20.0 m` margin), prioritize lateral expansion over the tight chassis core on tight curves, and validate behavior near interior obstacles (`add_obstacles = True`).
-
-### Global Planning & Track Design
-- **Track Update for D\* Lite / Reverse Mode:** Update the track so there is an optimistically faster path that turns out to be longer—triggering lap-2 exploration with D\* Lite and causing the car to back up / turn around to abandon the first path once reverse mode is enabled.
 
 ### Configuration, Visualization & Testing
 - **Programmatic 3-Circle Footprint:** Derive `circle_offsets` and `circle_radius` programmatically in `config.py` from chassis dimensions (length, width, rear overhang, circle count) instead of hardcoded numeric literals.
