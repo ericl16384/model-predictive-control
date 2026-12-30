@@ -6,6 +6,7 @@ Depends only on `config.py`.
 """
 
 from dataclasses import asdict, fields
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -363,3 +364,80 @@ class LiveSimBuffer:
             for name, arr in self._logs_dict().items():
                 out[name] = arr[: n + 1].copy() if name == "states" else arr[:n].copy()
             return out
+
+
+def default_event_log_path(save_path: str | Path | None) -> Path:
+    """Derives the default event log path alongside `save_path` (or `sim_events.log`)."""
+    if save_path is not None:
+        p = Path(save_path)
+        return p.with_name(f"{p.stem}_events.log")
+    return Path("sim_events.log")
+
+
+class SimEventLogger:
+    """Immediate-flush plain-text event logger for notable Stage 7 simulation events."""
+
+    def __init__(self, filepath: str | Path, cfg: SimConfig, *, append: bool = False):
+        self.filepath = Path(filepath)
+        self.filepath.parent.mkdir(parents=True, exist_ok=True)
+        mode = "a" if append else "w"
+        self._fh = open(self.filepath, mode, encoding="utf-8")
+        self.counts: dict[str, int] = {}
+
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        action = "RESUMED" if append else "STARTED"
+        self._fh.write(
+            f"=== Stage 7 Event Log {action} {ts} | track={cfg.track_type} "
+            f"| use_sfcs={cfg.use_sfcs} use_contingency_tail={cfg.use_contingency_tail} "
+            f"use_vcap={cfg.use_vcap} bspline_smooth_iters={cfg.bspline_smooth_iters} "
+            f"w_wall={cfg.w_wall} add_obstacles={cfg.add_obstacles} "
+            f"slow_tick_ms={cfg.event_log_slow_tick_ms:.0f} ===\n"
+        )
+        self._fh.flush()
+
+    def log_event(
+        self,
+        event_type: str,
+        k: int,
+        t_sim: float,
+        state: np.ndarray,
+        lap: float,
+        details: str,
+    ) -> None:
+        if self._fh is None or self._fh.closed:
+            return
+        self.counts[event_type] = self.counts.get(event_type, 0) + 1
+        x, y, v = float(state[0]), float(state[1]), float(state[3])
+        self._fh.write(
+            f"[k={k:04d} t={t_sim:6.1f}s] {event_type:<20s} | "
+            f"pos=({x:6.1f},{y:6.1f}) v={v:5.2f}m/s lap={lap:4.2f} | {details}\n"
+        )
+        self._fh.flush()
+
+    def write_summary(
+        self,
+        n_steps_done: int,
+        total_progress: float,
+        track_length: float,
+        min_clr: float,
+        mean_solve_ms: float,
+        max_solve_ms: float,
+    ) -> None:
+        if self._fh is None or self._fh.closed:
+            return
+        laps = total_progress / track_length if track_length > 0.0 else 0.0
+        counts_str = (
+            ", ".join(f"{name}={cnt}" for name, cnt in sorted(self.counts.items()))
+            if self.counts
+            else "none"
+        )
+        self._fh.write(
+            f"--- RUN_SUMMARY | steps={n_steps_done} dist={total_progress:.1f}m (lap {laps:.2f}) "
+            f"| min_clr={min_clr:+.3f}m | solve_ms mean={mean_solve_ms:.1f} max={max_solve_ms:.1f} "
+            f"| events: {counts_str} ---\n"
+        )
+        self._fh.flush()
+
+    def close(self) -> None:
+        if self._fh is not None and not self._fh.closed:
+            self._fh.close()

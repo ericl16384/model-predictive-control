@@ -18,7 +18,7 @@ import numpy as np
 
 from config import SimConfig
 from mpc import KinematicMPCC, ReferenceSpline, build_rk4_integrator
-from save_load import LiveSimBuffer, load_checkpoint
+from save_load import LiveSimBuffer, SimEventLogger, default_event_log_path, load_checkpoint
 from world import (
     LidarSensor,
     OccupancyGrid,
@@ -254,6 +254,7 @@ def _run_loop(
     resume_state: dict,
     save_path: str | Path | None = None,
     save_every: int = 10,
+    event_log_path: str | Path | None = None,
 ) -> None:
     cfg = buf.cfg
     start_k = buf.n_completed
@@ -281,6 +282,17 @@ def _run_loop(
     last_valid_X = resume_state["last_valid_X"]
     last_valid_V_theta = resume_state["last_valid_V_theta"]
     last_valid_X_b = None
+
+    fs_names = ("NOMINAL", "SHIFTED", "FAILSAFE_BRAKE")
+    prev_fs_mode = 0 if fail_count == 0 else (1 if fail_count == 1 else 2)
+    fs_start_k: int | None = start_k if prev_fs_mode != 0 else None
+    event_log: SimEventLogger | None = None
+    if cfg.enable_event_log:
+        resolved_log = (
+            Path(event_log_path) if event_log_path is not None else default_event_log_path(save_path)
+        )
+        event_log = SimEventLogger(resolved_log, cfg, append=(start_k > 0))
+    last_k = start_k
 
     def current_resume_state() -> dict:
         return {
@@ -431,6 +443,7 @@ def _run_loop(
             )
 
             # 4. Zero-rebuild MPCC solve
+            last_k = k
             if k in cfg.force_fail_steps:
                 sol = {
                     "converged": False,
@@ -438,6 +451,10 @@ def _run_loop(
                     "s_wall_max": 0.0,
                     "s_ics": 0.0,
                     "s_term_align": 0.0,
+                    "return_status": "Forced_Failure",
+                    "iter_count": 0,
+                    "inf_pr": float("nan"),
+                    "inf_du": float("nan"),
                 }
             else:
                 sol = mpc.solve(
@@ -493,6 +510,7 @@ def _run_loop(
             else:
                 X_b_log = np.full((5, cfg.contingency_knots + 1), np.nan, dtype=np.float64)
 
+            step_state = state
             next_state = np.array(plant_rk4(state, u_cmd)).flatten()
             a_prev = float(u_cmd[0])
             v_theta_prev = v_theta_cmd
@@ -541,13 +559,93 @@ def _run_loop(
                 contingency_preds=X_b_log.astype(np.float32),
             )
 
+            if event_log is not None:
+                t_sim = k * cfg.dt
+                lap = total_progress / spline.length
+                d_vis = theta_frontier - theta
+                r_status = sol.get("return_status", "unknown")
+                r_iter = sol.get("iter_count", -1)
+                r_pr = sol.get("inf_pr", float("nan"))
+                r_du = sol.get("inf_du", float("nan"))
+
+                if clr < 0.0:
+                    event_log.log_event(
+                        "COLLISION", k, t_sim, step_state, lap,
+                        f"clr={clr:+.3f}m s_wall={sol['s_wall_max']:.4f}m mode={fs_names[fs_mode]}",
+                    )
+
+                if not sol["converged"]:
+                    event_log.log_event(
+                        "SOLVER_FAIL", k, t_sim, step_state, lap,
+                        f"fail_count={fail_count} mode={fs_names[fs_mode]} status={r_status} "
+                        f"iter={r_iter} inf_pr={r_pr:.3e} inf_du={r_du:.3e} "
+                        f"solve_ms={sol['solve_ms']:.1f} d_vis={d_vis:.1f}m clr={clr:+.3f}m",
+                    )
+                elif r_status not in ("Solve_Succeeded", "unknown"):
+                    event_log.log_event(
+                        "SOLVER_ACCEPTABLE", k, t_sim, step_state, lap,
+                        f"status={r_status} iter={r_iter} inf_pr={r_pr:.3e} "
+                        f"inf_du={r_du:.3e} solve_ms={sol['solve_ms']:.1f}",
+                    )
+
+                if fs_mode != prev_fs_mode:
+                    if fs_mode == 0:
+                        dur = k - fs_start_k if fs_start_k is not None else 0
+                        detail = f"{fs_names[prev_fs_mode]} -> {fs_names[fs_mode]} ticks={dur}"
+                        fs_start_k = None
+                    else:
+                        if fs_start_k is None:
+                            fs_start_k = k
+                        detail = f"{fs_names[prev_fs_mode]} -> {fs_names[fs_mode]}"
+                    event_log.log_event("FAILSAFE_TRANSITION", k, t_sim, step_state, lap, detail)
+                    prev_fs_mode = fs_mode
+
+                if sol["converged"] and (
+                    sol["s_wall_max"] > cfg.event_log_slack_thresh
+                    or sol["s_ics"] > cfg.event_log_slack_thresh
+                ):
+                    event_log.log_event(
+                        "EMERGENCY_BRAKE_ICS", k, t_sim, step_state, lap,
+                        f"s_wall={sol['s_wall_max']:.4f}m s_ics={sol['s_ics']:.4f} "
+                        f"s_term={sol.get('s_term_align', 0.0):.4f} clr={clr:+.3f}m d_vis={d_vis:.1f}m",
+                    )
+
+                if tick_total_ms >= cfg.event_log_slow_tick_ms:
+                    event_log.log_event(
+                        "SLOW_TICK", k, t_sim, step_state, lap,
+                        f"tick_ms={tick_total_ms:.1f} mpc_ms={sol['solve_ms']:.1f} "
+                        f"lidar_ms={lidar_ms:.1f} grid_ms={grid_ms:.1f} "
+                        f"plan_ms={planner_ms:.1f} other_ms={other_ms:.1f} "
+                        f"iter={r_iter} status={r_status}",
+                    )
+
             if save_path is not None and save_every > 0 and (k + 1) % save_every == 0:
                 buf.save(save_path, current_resume_state())
     except Exception as exc:
         traceback.print_exc()
+        if event_log is not None:
+            event_log.log_event(
+                "SIM_EXCEPTION", last_k, last_k * cfg.dt, state,
+                total_progress / spline.length if spline.length > 0.0 else 0.0,
+                f"{type(exc).__name__}: {exc}",
+            )
         with buf.lock:
             buf.error = exc
     finally:
+        if event_log is not None:
+            n_done = buf.n_completed
+            if n_done > 0:
+                min_clr_done = float(np.min(buf.min_clearance[:n_done]))
+                mean_solve = float(np.mean(buf.solve_times_ms[:n_done]))
+                max_solve = float(np.max(buf.solve_times_ms[:n_done]))
+            else:
+                min_clr_done = float("nan")
+                mean_solve = 0.0
+                max_solve = 0.0
+            event_log.write_summary(
+                n_done, total_progress, spline.length, min_clr_done, mean_solve, max_solve
+            )
+            event_log.close()
         if save_path is not None and buf.n_completed > start_k:
             buf.save(save_path, current_resume_state())
         with buf.lock:
@@ -562,17 +660,23 @@ def start_live_simulation(
     target_duration: float | None = None,
     save_every: int = 10,
     generate: bool = True,
+    event_log_path: str | Path | None = None,
 ) -> tuple[LiveSimBuffer, threading.Thread | None]:
     """Starts (or resumes) simulation generation in a background thread and returns a LiveSimBuffer."""
     buf, spline, resume_state = prepare_simulation(
         cfg=cfg, resume_from=resume_from, target_duration=target_duration
+    )
+    resolved_log_str = (
+        str(Path(event_log_path) if event_log_path is not None else default_event_log_path(save_path))
+        if buf.cfg.enable_event_log
+        else "OFF"
     )
     print(
         f"[Note] Stage 7 | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
         f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | "
-        f"gamma={buf.cfg.vis_shift_gamma} | save={save_path}"
+        f"gamma={buf.cfg.vis_shift_gamma} | save={save_path} | event_log={resolved_log_str}"
     )
 
     if not generate or spline is None or buf.n_completed >= buf.n_steps:
@@ -582,7 +686,7 @@ def start_live_simulation(
 
     thread = threading.Thread(
         target=_run_loop,
-        args=(buf, spline, resume_state, save_path, save_every),
+        args=(buf, spline, resume_state, save_path, save_every, event_log_path),
         daemon=True,
     )
     thread.start()
@@ -596,19 +700,29 @@ def run_simulation(
     resume_from: str | Path | None = None,
     target_duration: float | None = None,
     save_every: int = 10,
+    event_log_path: str | Path | None = None,
 ) -> dict:
     """Runs (or resumes) a simulation synchronously and returns the standard results dict."""
     buf, spline, resume_state = prepare_simulation(
         cfg=cfg, resume_from=resume_from, target_duration=target_duration
     )
+    resolved_log_str = (
+        str(Path(event_log_path) if event_log_path is not None else default_event_log_path(save_path))
+        if buf.cfg.enable_event_log
+        else "OFF"
+    )
     print(
         f"[Note] Stage 7 | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
-        f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | gamma={buf.cfg.vis_shift_gamma}"
+        f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | gamma={buf.cfg.vis_shift_gamma} | "
+        f"event_log={resolved_log_str}"
     )
     if spline is not None and buf.n_completed < buf.n_steps:
-        _run_loop(buf, spline, resume_state, save_path=save_path, save_every=save_every)
+        _run_loop(
+            buf, spline, resume_state,
+            save_path=save_path, save_every=save_every, event_log_path=event_log_path,
+        )
     else:
         with buf.lock:
             buf.done = True

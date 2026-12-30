@@ -25,11 +25,6 @@
 
 ---
 
-## Simulation Event Text Log
-- Log notable simulation events (crashes/collisions, `FAILSAFE_BRAKE` activations, Emergency Braking (ICS), solver failures, failsafe transitions, etc.) to a text file for clear post-run review and debugging.
-
----
-
 ## Steering Angle Plot — Velocity-Dependent Safe Steering Band
 - On the steering angle telemetry plot, display the minimum and maximum valid steering angles for the instantaneous vehicle velocity $v$:
   $$|\delta| \le \min\!\left(\delta_{\max},\; \arctan\!\left(\frac{\mu g L}{v^2}\right)\right)$$

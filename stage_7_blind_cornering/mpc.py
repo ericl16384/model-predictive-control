@@ -17,6 +17,34 @@ from config import SimConfig
 from world import eval_uniform_cubic_bspline_2d
 
 
+def _extract_solver_stats(stats: dict | None, fallback_status: str = "unknown") -> dict:
+    """Extracts IPOPT return status, iteration count, and final primal/dual residuals."""
+    if not isinstance(stats, dict):
+        return {
+            "return_status": fallback_status,
+            "iter_count": -1,
+            "inf_pr": float("nan"),
+            "inf_du": float("nan"),
+        }
+    iters = stats.get("iterations")
+    inf_pr = float("nan")
+    inf_du = float("nan")
+    if isinstance(iters, dict):
+        pr_seq = iters.get("inf_pr")
+        du_seq = iters.get("inf_du")
+        if pr_seq is not None and len(pr_seq) > 0:
+            inf_pr = float(pr_seq[-1])
+        if du_seq is not None and len(du_seq) > 0:
+            inf_du = float(du_seq[-1])
+    raw_status = stats.get("return_status")
+    return {
+        "return_status": str(raw_status) if raw_status else fallback_status,
+        "iter_count": int(stats.get("iter_count", -1)),
+        "inf_pr": inf_pr,
+        "inf_du": inf_du,
+    }
+
+
 def build_rk4_integrator(wheelbase: float, dt: float, n_substeps: int = 1) -> ca.Function:
     """RK4 integrator for 5-state kinematic bicycle: x=[px, py, psi, v, delta], u=[a, delta_dot]."""
     x = ca.SX.sym("x", 5)
@@ -737,6 +765,10 @@ class KinematicMPCC:
         try:
             sol = self.opti.solve()
             solve_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                diag = _extract_solver_stats(sol.stats())
+            except Exception:
+                diag = _extract_solver_stats(None)
             X_pred = np.array(sol.value(self.X))
             U_opt = np.array(sol.value(self.U))
             Theta_pred = np.array(sol.value(self.Theta)).flatten()
@@ -756,8 +788,13 @@ class KinematicMPCC:
                 X_b_pred = None
                 U_b_opt = None
                 V_theta_b_opt = None
-        except RuntimeError:
+        except RuntimeError as exc:
             solve_ms = (time.perf_counter() - t0) * 1000.0
+            fallback = f"RuntimeError: {exc}"
+            try:
+                diag = _extract_solver_stats(self.opti.stats(), fallback_status=fallback)
+            except Exception:
+                diag = _extract_solver_stats(None, fallback_status=fallback)
             return {
                 "converged": False,
                 "u0": None,
@@ -770,6 +807,7 @@ class KinematicMPCC:
                 "s_ics": 0.0,
                 "s_term_align": 0.0,
                 "solve_ms": solve_ms,
+                **diag,
             }
 
         self._prev_X = X_pred
@@ -792,4 +830,5 @@ class KinematicMPCC:
             "s_ics": s_ics_val,
             "s_term_align": s_term_val,
             "solve_ms": solve_ms,
+            **diag,
         }

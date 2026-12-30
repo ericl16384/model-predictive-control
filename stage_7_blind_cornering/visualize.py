@@ -700,6 +700,8 @@ if __name__ == "__main__":
     parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit")
     parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
     parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
+    parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
+    parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
     parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel")
     args = parser.parse_args()
 
@@ -708,6 +710,8 @@ if __name__ == "__main__":
         cfg.track_type = args.track
     if args.obstacles:
         cfg.add_obstacles = True
+    if args.no_event_log:
+        cfg.enable_event_log = False
 
     save_path = None if args.no_save else (args.save or args.load or "sim_save.npz")
     buf, worker = start_live_simulation(
@@ -717,6 +721,7 @@ if __name__ == "__main__":
         target_duration=args.duration,
         save_every=args.save_every,
         generate=not args.no_resume,
+        event_log_path=args.event_log,
     )
 
     try:

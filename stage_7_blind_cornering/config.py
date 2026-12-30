@@ -121,6 +121,11 @@ class SimConfig:
     term_align_slack_margin: float = 5.0       # [-] multiplier for softened terminal alignment bounds
     w_imp: float = 50.0                        # impact kinetic energy penalty (s_wall * v^2)
 
+    # Stage 7: Simulation Event Text Log
+    enable_event_log: bool = True              # write notable simulation events to a text log file
+    event_log_slow_tick_ms: float = 1500.0     # [ms] threshold for logging SLOW_TICK events
+    event_log_slack_thresh: float = 1e-3       # threshold for logging EMERGENCY_BRAKE_ICS slack activations
+
     @property
     def effective_corridor_half_width(self) -> float:
         return self.corridor_half_width - self.circle_radius - self.wall_hard_pad
