@@ -43,6 +43,9 @@ class WorldConfig:
     grid_res: float = 0.25                     # [m/cell]
     grid_pad: float = 4.0                      # [m] padding around track bounding box
 
+    # Visualization options
+    enable_tiled_view: bool = False            # Deprecated: separate-world tiled comparison view (disabled by default due to render lag)
+
 
 @dataclass
 class CarConfig:
