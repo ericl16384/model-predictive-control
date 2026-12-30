@@ -10,99 +10,136 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 
 ## Architecture & Implementation Notes
 
+This section documents the active, currently implemented autonomous driving stack—spanning vehicle dynamics, MPCC formulation, lateral and longitudinal safety layers, onboard perception, and numerical failsafes.
+
 ### Core Formulation
 - **Dynamics:** 5-state kinematic bicycle `[px, py, psi, v, delta]` with controls `[a, delta_dot]` (isolated from virtual planning variables for hardware parity).
 - **Physics Limits:**
   - **Kamm's Circle (softened with slack $S \ge 0$):** $a_{\text{long}}^2 + a_{\text{lat}}^2 \le (\mu g)^2 + S$, where $a_{\text{lat}} = \frac{v^2 \tan(\delta)}{L}$.
   - **Power Curve (hard):** $a_{\text{long}} (v + 0.1) \le P_{\max} / m$.
-  - **Steering Rate (hard):** $|\dot{\delta}| \le \dot{\delta}_{\max}$, with smoothness penalties on $\dot{\delta}^2$, $\Delta a^2$, $\Delta v_\theta^2$.
+  - **Steering Rate (hard):** $|\dot{\delta}| \le \dot{\delta}_{\max}$ (`max_steer_rate = 50 deg/s`), with smoothness penalties on $\dot{\delta}^2$, $\Delta a^2$, $\Delta v_\theta^2$.
 - **Cartesian MPCC (No Frenet):**
   - Progress reward $-w_{\text{prog}} v_\theta$, heavy lag error $e_l$, tiny contouring tie-breaker $e_c$ so racing lines are wall/corridor-driven.
-  - **Stage 6 (Done):** Asymmetric variable-width track splines (`hw_left(s)`, `hw_right(s)`).
-  - **Stage 7 (Next):** Replace static `ca.interpolant` with an algebraic uniform cubic B-spline evaluated directly from `opti.parameter(2, M)` control points (zero solver rebuilds, `acados`-ready). Apply a cheap online minimum-curvature smoothing pass on control points strictly *before* $\theta_{\text{frontier}}$ (clamped inside confirmed `FREE` space with a post-pass curve clearance check) while freezing control points at/beyond $\theta_{\text{frontier}}$ for exact $C^2$ continuity and zero cheating. *(Revisit smoothing in unknown/optimistic regions once Stage 8 Dual D\* Lite is in place.)*
-- **Lateral & Collision Safety:**
-  - **3-Circle Footprint:** Encloses the $3.2\text{ m} \times 1.6\text{ m}$ chassis ($r \approx 0.962\text{ m}$, `wall_hard_pad = 0.05 m`), enforced in MPC and verified in `sim.py` against both walls and circular obstacles. *(Limitation: inflates flat-flank half-width by $\sim 0.16\text{ m}$ per side.)*
-  - **Safe Flight Corridors (Stages 7–8):** Per-knot linear half-spaces $A_k \mathbf{p}_k \le \mathbf{b}_k$ passed as fixed-size `opti.parameter` arrays `(K_max, 2)` and `(K_max,)` (default `K_max = 8`, unused faces padded with $0\cdot p_x + 0\cdot p_y \le 100$). Stage 7 defaults to `sfc_expansion_mode = "polygon_decomp"`: a **spline-indexed sequence of convex polygons** built via iterative tangent half-space clipping (DecompUtil / Liu et al. style) seeded on consecutive spline segments spaced by `sfc_station_ds` (with strict lateral `FREE`-space nudging around obstacles and inner-subset vertex pruning to `<= K_max` faces), where both racing horizon and contingency tail knots are assigned to their best-fitting shared polygon before `mpc.solve()`. Legacy oriented-rectangle modes (`"three_phase"` and `"alternating"`) remain selectable and benchmarkable via `--compare-preset sfc_poly` / `sfc_algo`.
-  - **Dynamic Soft Cushion:** $C^2$-smooth normalized cubic penalty on per-face clearance $d_i = b_i - \mathbf{a}_i^T \mathbf{p}_k$ inside speed-dependent buffer $d_{\text{margin}}(v) = d_0 + \tau_{\text{lat}} v$ (calibrate $d_0, \tau_{\text{lat}}$ in Stage 12).
-- **Longitudinal Safety (Anti-ICS) & Active Perception (Stage 7):**
-  - **Embedded Coarse Contingency Braking Tail (Active, `use_contingency_tail = True`):** Replaces centerline-curvature `v_cap(theta)` by branching a coarse braking trajectory directly inside the NLP from `(X[:, N], Theta[N])` over `contingency_knots = 10` knots at `contingency_dt = 0.6 s` (2-substep RK4 integration for accuracy without extra variables). Enforces braking-only controls (`[-a_brake_safe, 0]`), conservative Kamm's circle (`a_fric_safe = 0.7 * mu * g`), 3-circle wall/SFC constraints with zero progress reward, terminal stop `v_end <= S_b_stop`, and confirmed-`FREE` frontier reach (`Theta_b[-1] + front_reach + v_N * t_delay <= theta_frontier_loc + d_theta_vis_N + S_b_front`), all softened with horizon-scaled exact-penalty slacks (`w_ics_lin`).
-  - **Multi-Knot Safe Speed Envelope $v_{\text{cap}}(\theta)$ (Superseded, `use_vcap = False`):** Previously computed a 1D backward-integrated profile over centerline curvature; kept behind `use_vcap = False` while the contingency tail serves as the active Anti-ICS mechanism.
-  - **Active Perception / Viewable-Road Gain (Stage 7):** Physics-coupled linearized frontier shift $\Delta\theta_{\text{vis}}(\mathbf{p}_k) = \gamma \, \nabla\theta_{\text{frontier}} \cdot (\mathbf{p}_k - \mathbf{p}_0)$ (clamped) estimated via lateral virtual line-of-sight probes against the current `OccupancyGrid`. **Delayed-Shift Rule:** enforce strict unshifted $v_{\text{cap}}(\theta_k)$ on immediate knots ($k = 1 \dots k_{\text{safe}}$) and apply the shift on future knots ($k > k_{\text{safe}}$) so the car widens on blind corners without ever violating Anti-ICS if the corner is blocked—automatically vanishing once mapped.
-- **Unified Always-Feasible Solver & Exact-Penalty Guarantee:**
-  - Single `KinematicMPCC` solver every tick: physical/actuator constraints are hard; environmental/safety constraints (walls/SFCs, Anti-ICS/$v_{\text{cap}}$, Kamm's circle) are softened with non-negative slacks.
-  - Crash mitigation: $J_{\text{col}} = \sum_{k=1}^N (w_{\text{wall,lin}} s_{\text{wall},k} + w_{\text{imp}} s_{\text{wall},k} v_k^2)$.
-  - **Exact-Penalty Rule:** Never hardcode fixed linear slack weights; derive them dynamically in `SimConfig` from total horizon-scaled progress reward (`margin * (N + N_b) * w_prog * max_speed`, via `total_horizon_knots` when the contingency braking tail is active).
-- **Numerical Failsafe Ladder:** Never command `opti.debug.value`. Tick $n+1$: shifted control from tick $n$; Tick $n+2+$: **Failsafe Braking** — Kamm-limited braking + arc-length-tracked pure-pursuit steering (`compute_failsafe_brake_control`). Retry nominal MPC every tick. *(Terminology: **Emergency Braking** is reserved for ICS situations where MPC minimizes impact kinetic energy / crash damage.)*
-- **Perception & World (`world.py` — Done through Stage 6, upgraded in Stage 7):**
-  - Consolidated track/wall/obstacle generators (`wide_circuit`, `blind_loop`, `dead_end`, `rectangle`, `figure8`). Expose `add_obstacles: bool` in `SimConfig`.
-  - `LidarSensor`: 270 rays / $270^\circ$ FOV, `lidar_range = 100 m`, per-ray uniform angular phase jitter, vectorized ray-segment + ray-circle intersection.
-  - `OccupancyGrid`: Raw (uninflated) `0.25 m` clamped log-odds grid (`[-5, +5]`, updates `+0.85`/`-0.40`, thresholds `-0.35`/`+0.40`). **Stage 7 upgrade:** Geometric LiDAR wedge rasterization between adjacent rays capped by $\min(r_i - \text{pad}, r_{i+1} - \text{pad}, d_{\min}/\Delta\alpha_i)$ to eliminate sparse long-range `UNKNOWN` slivers without morphological closing or wall erosion. Inflated masks derived on demand in Stage 8.
-- **Global Planning Architecture (Stage 8 — Dual D\* Lite + $\beta$):**
-  - Clean separation: **Global Planner** picks branches via **Dual D\* Lite** (optimistic `FREE` $\cup$ `UNKNOWN` vs. pessimistic `FREE`-only) and suboptimality-ratio trigger $C_{\text{opt}} < \beta \cdot C_{\text{safe}}$ (anchored at a one-way start/finish choke point on circuits, or fixed goal on mazes). **MPC** optimizes the racing line and blind-corner widening inside the SFCs.
-  - **Cadence:** Global D\* Lite + B-spline replanning at **2 Hz + hard validity interrupts** (newly obstructed path, large off-path deviation, lap rollover). Forward-only **SFCs + $v_{\text{cap}}(\theta)$ rebuilt every MPC tick**.
-  - **Real-Time / Parallelism Note:** All global planning and map-processing tasks must eventually be interruptible and run asynchronously in parallel (with continuous incremental maintenance / optimistic-heuristic reuse for the pessimistic D\* Lite to avoid Lap-1-closure latency spikes).
-- **Stage 12 Upgrades (Sim-to-Real):** F1TENTH Gym, noisy LiDAR, EKF/UKF state estimation, traction-loss detection/handling, actuation latency calibration, fixed non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark), and `acados` SQP-RTI port.
-- **Config Hygiene:** Keep tunable and geometric constants in `config.py` (or derive them programmatically from vehicle/track geometry) rather than hardcoding numeric limits in solver or world code.
+  - Asymmetric variable-width track splines (`hw_left(s)`, `hw_right(s)`).
+  - **Zero-Rebuild Algebraic B-Spline:** Evaluates a local uniform cubic B-spline directly from `opti.parameter(2, M)` control points (`bspline_n_ctrl = 75`, `bspline_ctrl_ds = 3.0 m`, `bspline_n_back = 3`), eliminating solver rebuilds and keeping the NLP `acados`-ready.
+  - **Frontier-Frozen Minimum-Curvature Smoothing (Implemented, Currently Disabled):** An online biharmonic relaxation pass exists to smooth control points strictly *before* $\theta_{\text{frontier}}$ (clamped inside confirmed `FREE` space with a post-pass curve clearance check) while freezing control points at/beyond $\theta_{\text{frontier}}$ for exact $C^2$ continuity and zero cheating (`bspline_smooth_iters = 0` pending reactivation and verification).
+
+### Lateral & Collision Safety
+- **3-Circle Footprint:** Encloses the $3.2\text{ m} \times 1.6\text{ m}$ chassis (`circle_offsets = (0.1333, 1.2, 2.2667) m`, `circle_radius = 0.962 m`, `wall_hard_pad = 0.05 m`), enforced in MPC and verified in `sim.py` against both walls and circular obstacles. *(Limitation: inflates flat-flank half-width by $\sim 0.16\text{ m}$ per side.)*
+- **Convex Polygon Safe Flight Corridors (SFCs):** Active (`use_sfcs = True`, `sfc_expansion_mode = "polygon_decomp"`). Per-knot linear half-spaces $A_k \mathbf{p}_k \le \mathbf{b}_k$ are passed as fixed-size `opti.parameter` arrays `(K_max, 2)` and `(K_max,)` (`sfc_k_max = 8`, unused faces padded with $0\cdot p_x + 0\cdot p_y \le 100$). The polygon sequence is built via iterative tangent half-space clipping (DecompUtil / Liu et al. style) seeded on consecutive spline segments spaced by `sfc_station_ds` (with strict lateral `FREE`-space nudging around obstacles and inner-subset vertex pruning to $\le K_{\max}$ faces). Both racing horizon and contingency tail knots are assigned to their best-fitting shared polygon before `mpc.solve()`.
+- **Dynamic Soft Cushion:** Active (`w_wall = 40.0`). $C^2$-smooth normalized cubic penalty on per-face clearance $d_i = b_i - \mathbf{a}_i^T \mathbf{p}_k$ inside speed-dependent buffer $d_{\text{margin}}(v) = d_0 + \tau_{\text{lat}} v$ (`wall_margin_base = 0.15 m`, `wall_margin_tau = 0.08 s`, placeholders awaiting hardware/noise calibration).
+
+### Longitudinal Safety (Anti-ICS) & Active Perception
+- **Embedded Coarse Contingency Braking Tail:** Active (`use_contingency_tail = True`). Branches a coarse braking trajectory directly inside the NLP from `(X[:, N], Theta[N])` over `contingency_knots = 10` knots at `contingency_dt = 0.6 s` (2-substep RK4 integration for accuracy without extra variables). Enforces braking-only controls (`[-a_brake_safe, 0]`), conservative Kamm's circle (`a_fric_safe = 0.7 * mu * g`), 3-circle wall/SFC constraints with zero progress reward, terminal stop `v_end <= S_b_stop`, and confirmed-`FREE` frontier reach (`Theta_b[-1] + front_reach + v_N * t_delay <= theta_frontier_loc + d_theta_vis_N + S_b_front`), all softened with horizon-scaled exact-penalty slacks (`w_ics_lin`).
+- **Active Perception / Viewable-Road Gain:** Physics-coupled linearized frontier shift $\Delta\theta_{\text{vis}}(\mathbf{p}_k) = \gamma \, \nabla\theta_{\text{frontier}} \cdot (\mathbf{p}_k - \mathbf{p}_0)$ (`vis_shift_gamma = 0.5`, clamped at `vis_shift_max = 15.0 m`) estimated via lateral virtual line-of-sight probes against the current `OccupancyGrid`. **Delayed-Shift Rule:** enforce strict unshifted reach on immediate knots ($k = 1 \dots k_{\text{safe}}$, `vis_shift_k_safe = 2`) and apply the shift on future knots ($k > k_{\text{safe}}$) so the car widens on blind corners without violating Anti-ICS if the corner is blocked—automatically vanishing once mapped.
+
+### Unified Solver, Exact-Penalty Guarantee & Failsafe Ladder
+- **Always-Feasible Solver:** Single `KinematicMPCC` solver every tick: physical/actuator constraints are hard; environmental/safety constraints (walls/SFCs, Anti-ICS/frontier reach, terminal heading alignment `e_psi_term_max`, Kamm's circle) are softened with non-negative slacks.
+- **Crash Mitigation:** $J_{\text{col}} = \sum_{k=1}^N (w_{\text{wall,lin}} s_{\text{wall},k} + w_{\text{imp}} s_{\text{wall},k} v_k^2)$.
+- **Exact-Penalty Rule:** Never hardcode fixed linear slack weights; derive them dynamically in `SimConfig` from total horizon-scaled progress reward (`margin * (N + N_b) * w_prog * max_speed`, via `total_horizon_knots` when the contingency braking tail is active).
+- **Numerical Failsafe Ladder:** Never command `opti.debug.value`. Tick $n+1$: shifted control from tick $n$; Tick $n+2+$: **`FAILSAFE_BRAKE`** — Kamm-limited braking + arc-length-tracked pure-pursuit steering (`compute_failsafe_brake_control`), with deceleration-seeded SFC fallback. Retry nominal MPC every tick. *(Terminology: **Emergency Braking** / `EMERGENCY_BRAKE_ICS` is reserved for ICS situations where a converged MPC solution minimizes impact kinetic energy / crash damage.)*
+
+### Perception & World (`world.py`)
+- **Tracks & Obstacles:** Consolidated generators for `wide_circuit` (default, ~15 m width, 130 m straight with 1/3-down start, narrow spot, hairpin), `blind_loop`, `dead_end`, `rectangle`, and `figure8`. Interior circular obstacles are enabled by default (`add_obstacles = True`).
+- **2D LiDAR (`LidarSensor`):** 270 rays / $270^\circ$ FOV, `lidar_range = 50.0 m`, per-ray uniform angular phase jitter, vectorized ray-segment + ray-circle intersection.
+- **Occupancy Grid (`OccupancyGrid`):** Raw (uninflated) `0.25 m` clamped log-odds grid (`[-5, +5]`, updates `+0.85`/`-0.40`, thresholds `-0.35`/`+0.40`) using geometric LiDAR wedge rasterization between adjacent rays capped by $\min(r_i - \text{pad}, r_{i+1} - \text{pad}, d_{\min}/\Delta\alpha_i)$ to eliminate sparse long-range `UNKNOWN` slivers without morphological closing or wall erosion.
+
+### Config Hygiene
+- Keep tunable and geometric constants in `config.py` (or derive them programmatically from vehicle/track geometry) rather than hardcoding numeric limits in solver, world, or visualization code.
+
+---
+
+## Deprecated & Superseded Features
+
+These features were implemented earlier in development, have been superseded by newer designs, and remain disabled or optional solely for A/B benchmarking or backward compatibility.
+
+- **Multi-Knot Safe Speed Envelope ($v_{\text{cap}}(\theta)$):** Retained behind `use_vcap = False` (`vcap_n_knots = 50`); superseded by the embedded coarse contingency braking tail.
+- **Oriented-Rectangle SFC Modes (`"three_phase"`, `"alternating"`):** Selectable via `sfc_expansion_mode` for benchmarking (`--compare-preset sfc_poly` / `sfc_algo`); superseded as default by `"polygon_decomp"`.
+- **Spline-Corridor Wall Bounds (`use_sfcs = False`):** Retained as a diagnostic A/B toggle; superseded by convex polygon SFCs.
+- **Separate-World Tiled Comparison View (`Separate` mode):** Disabled by default (`enable_tiled_view = False`, re-enable with `--enable-tiled-view`) due to render lag; superseded by single-world **Overlay** comparison mode and may be removed in a future update.
 
 ---
 
 ## Tech Stack & Profiling
-- **Dependencies:** `config.py` $\rightarrow$ `world.py` / `save_load.py` / `mpc.py` $\rightarrow$ `planner.py` *(Stage 8)* $\rightarrow$ `sim.py` $\rightarrow$ `viz_components.py` / `visualize.py`.
-- **Visualization (`matplotlib` blitted):** Staying on `matplotlib` until FPS becomes limiting (fallback: Rerun or PyQtGraph). Visual settings are consolidated in `VisualConfig` (`config.py`: `enable_tiled_view`, `show_track_outline`, `show_track_spline`, `show_footprint_circles`, `match_path_color_to_car`, `show_kamm_circle`, and configurable `graph_line_width`, default `1.5 pt` — 50% thicker than the previous halved weights; override via `--graph-line-width`). Current dashboard includes a pure-greyscale occupancy grid with perceptually-spaced luminance discontinuities between confirmed `OCCUPIED` (dark charcoal → pure black), `UNKNOWN` (medium grey), and confirmed `FREE` (light grey → near-white), optional ground-truth track outline, centerline spline, and 3-circle footprint overlays (`show_track_outline = False`, `show_track_spline = False`, `show_footprint_circles = False`; enable with `--show-track-outline` / `--show-track-spline` / `--show-footprint-circles`), current-tick LiDAR hits, color-coded MPC horizon (Red = friction+brake, Yellow = friction+accel, Orange = other), and 4 stacked telemetry plots (Velocity, color-coded Acceleration, Steering, and Compute Time profiler) with click and click-and-drag timeline scrubbing (throttled redraws, restoring the previous pause state on release).
-- **Simulation Event Text Log (`SimEventLogger` in `save_load.py`):** Immediate-flush plain-text log (default `<save_stem>_events.log`, or `sim_events.log` when `--no-save`; toggle via `cfg.enable_event_log` / `--no-event-log`, override path via `--event-log`). Logs `COLLISION`, `SOLVER_FAIL` and `SOLVER_ACCEPTABLE` (with exact IPOPT `return_status`, `iter_count`, and final `inf_pr` / `inf_du` residuals), `FAILSAFE_TRANSITION` (with episode tick count), `EMERGENCY_BRAKE_ICS` (converged slack above `event_log_slack_thresh`), `SLOW_TICK` (ticks >= `event_log_slow_tick_ms`), `SIM_EXCEPTION`, and a `RUN_SUMMARY` footer.
-- **Multi-Car Side-by-Side Benchmarking & Config Split (`config.py`, `sim.py`, `visualize.py`):**
-  - `SimConfig` is split into `WorldConfig` (track, obstacles, `dt`, duration, grid bounds), `CarConfig` (identity/color, vehicle physics, sensors, B-spline, SFC, MPCC weights, logging), and `VisualConfig` (display toggles, HUD/overlay options, `graph_line_width`), with `SimConfig(CarConfig, WorldConfig, VisualConfig)` retained as a backwards-compatible facade (`from_parts`, `world_config`, `car_config`, `visual_config`).
+
+This section summarizes module dependencies and the supporting tooling used to run, inspect, log, and benchmark simulations.
+
+- **Dependencies:** `config.py` $\rightarrow$ `world.py` / `save_load.py` / `mpc.py` $\rightarrow$ `planner.py` *(planned)* $\rightarrow$ `sim.py` $\rightarrow$ `viz_components.py` / `visualize.py`.
+- **Configuration Split (`config.py`):** `SimConfig` is split into `WorldConfig` (track, obstacles, `dt`, duration, grid bounds), `CarConfig` (identity/color, vehicle physics, sensors, B-spline, SFC, MPCC weights, logging), and `VisualConfig` (display toggles, HUD/overlay options, `graph_line_width`), with `SimConfig(CarConfig, WorldConfig, VisualConfig)` retained as a backwards-compatible facade (`from_parts`, `world_config`, `car_config`, `visual_config`).
+- **Visualization (`matplotlib` blitted):** Staying on `matplotlib` until FPS becomes limiting (fallback: Rerun or PyQtGraph). Visual settings live in `VisualConfig` (`enable_tiled_view`, `show_track_outline`, `show_track_spline`, `show_footprint_circles`, `match_path_color_to_car`, `show_kamm_circle`, and `graph_line_width`, default `1.5 pt`; override via `--graph-line-width`). The dashboard renders:
+  - Pure-greyscale occupancy grid with perceptually spaced luminance discontinuities between confirmed `OCCUPIED` (dark charcoal → pure black), `UNKNOWN` (medium grey), and confirmed `FREE` (light grey → near-white).
+  - Optional ground-truth track outline and obstacles (`show_track_outline = False`), centerline spline (`show_track_spline = False`), and 3-circle footprint (`show_footprint_circles = False`), enabled via `--show-track-outline`, `--show-track-spline`, and `--show-footprint-circles`.
+  - Current-tick LiDAR hits, color-coded MPC horizon (Red = friction+brake, Yellow = friction+accel, Orange = other), deduplicated horizon + fainter contingency-tail SFC polygons, historical `g_vis` sticks, and `FAILSAFE_BRAKE` overlays.
+  - 4 stacked telemetry plots (Velocity, color-coded Acceleration, Steering, and Compute Time profiler) with click and click-and-drag timeline scrubbing (throttled redraws, restoring the previous pause state on release).
+- **Simulation Event Text Log (`SimEventLogger` in `save_load.py`):** Immediate-flush plain-text log (default `<save_stem>_events.log`, or `sim_events.log` when `--no-save`; toggle via `cfg.enable_event_log` / `--no-event-log`, override path via `--event-log`). Logs `COLLISION`, `SOLVER_FAIL` and `SOLVER_ACCEPTABLE` (with exact IPOPT `return_status`, `iter_count`, and final `inf_pr` / `inf_du` residuals), `FAILSAFE_TRANSITION` (with episode tick count), `EMERGENCY_BRAKE_ICS` (converged slack above `event_log_slack_thresh`), `SLOW_TICK` (ticks $\ge$ `event_log_slow_tick_ms`), `SIM_EXCEPTION`, and a `RUN_SUMMARY` footer.
+- **Multi-Car Side-by-Side Benchmarking (`sim.py`, `viz_components.py`, `visualize.py`):**
   - Live multi-car runs via `start_multi_live_simulation()` / `run_multi_simulation()` or CLI flags `--compare-preset {sfc,sfc_poly,sfc_algo,smooth,wall,vis,tail}` / repeatable `--car 'name=...,use_sfcs=true'`, and offline comparison via `--compare runA.npz runB.npz`.
-  - Multi-car comparison viewer (`animate_comparison()`) in **Overlay** mode (shared map showing the focused car's occupancy grid/SFCs/LiDAR with all cars overlaid using matching car color for each car's body, driven trail, and MPC horizon — distinguished by car placement and line thickness — plus a lighter dashed contingency tail; synchronized to the focused car's simulated tick with lagging cars hidden on the map and marked by dark crosshatching on their color-coded selector buttons; switch focus via `1`–`9` / `Tab` or bottom **focus buttons**; includes a configurable historical trail-length text box (applies on Enter or focus release, clipping both driven trails and active-perception `g_vis` sticks), wrapped 2-cars-per-row HUD, `VisualConfig.graph_line_width`-scaled graph line weights, clean compute lines without shaded bars, a consolidated horizontal car-color legend strip above the right-hand telemetry column so each graph's legend shows only its own plot-specific references, and click/drag time scrubbing on the telemetry graphs that throttles redraws and restores the previous pause state on release). Press `c` (or `--match-car-color`) to toggle hue-matched vs. friction/accel limit horizon coloring.
-  - **Deprecation Notice:** The separate-world **tiled (`Separate`) comparison view** is **deprecated** and disabled by default (`enable_tiled_view = False` in `VisualConfig`, re-enable with `--enable-tiled-view`) due to render lag, and may be removed in a future update.
+  - Comparison viewer (`animate_comparison()`) in **Overlay** mode: shared map showing the focused car's occupancy grid/SFCs/LiDAR with all cars overlaid using matching car color for each car's body, driven trail, and MPC horizon (distinguished by car placement and line thickness) plus a lighter dashed contingency tail; synchronized to the focused car's simulated tick with lagging cars hidden on the map and marked by dark crosshatching on their color-coded selector buttons; switch focus via `1`–`9` / `Tab` or bottom focus buttons; includes a historical trail-length text box (applies on Enter or focus release, clipping both driven trails and active-perception `g_vis` sticks), wrapped 2-cars-per-row HUD, `graph_line_width`-scaled graph lines, clean compute lines without shaded bars, consolidated car-color legend strip above the telemetry column, and click/drag timeline scrubbing. Press `c` (or `--match-car-color`) to toggle hue-matched vs. friction/accel limit horizon coloring.
 
 ---
 
 ## Staged Roadmap
+
+This section tracks completed milestones and outlines upcoming development stages.
+
 1. **Core NMPC *(Done)*:** Kinematic bicycle tracking fixed path in CasADi/IPOPT.
 2. **Physics & Limits *(Done)*:** `delta` state, steering rate limits, Kamm's circle slack, power curve.
 3. **Cartesian MPCC *(Done)*:** Periodic cubic B-spline, progress maximization, footprint-offset corridor, speed-dependent cubic wall cushion.
 4. **Anti-ICS *(Done — Stress Tests Deferred to Stage 9)*:** Unified always-feasible solver, horizon-scaled exact-penalty slacks, 3-circle footprint, failsafe ladder, live blitted viz, atomic `.npz` save/resume.
 5. **LiDAR *(Done)*:** 270-ray LiDAR + raw clamped log-odds `OccupancyGrid`, footprint-wide frontier extraction, per-step scan checkpointing.
 6. **Wide Circuit, Asymmetric Splines, World Abstraction & Profiling *(Done)*:** Consolidated world/track/obstacle generation into `world.py`, asymmetric `hw_left`/`hw_right` splines, `wide_circuit` (~15 m width, 130 m straight with 1/3-down start, narrow spot, hairpin, optional circular obstacles), 4-panel telemetry with color-coded MPC/accel limits and stacked compute-time profiler.
-7. **Zero-Rebuild MPCC, Coarse Contingency Braking Tail, SFCs & Active Perception *(In Progress — Contingency Tail, Polygon SFCs, Event Log & Multi-Car Benchmarking Implemented)*:** Geometric LiDAR wedge rasterization, native parametric `ca.bspline` (`opti.parameter(2, M)`, `M = 75`), embedded coarse contingency braking tail (`use_contingency_tail = True`, 10 knots at `0.6 s`), spline-indexed convex polygon SFCs via iterative tangent half-space clipping (`sfc_expansion_mode = "polygon_decomp"`, `K_max = 8`, deduplicated horizon + fainter contingency-tail visualization; legacy `"three_phase"` and `"alternating"` rectangle modes retained), deceleration-seeded `FAILSAFE_BRAKE` SFC fallback, terminal heading alignment bound (`e_psi_term_max`; hardcoded `e_c_term_max` removed), physics-coupled delayed-shift active perception, immediate-flush simulation event text log (`SimEventLogger` with exact IPOPT diagnostics), `WorldConfig`/`CarConfig` split with two-mode multi-car benchmarking (`--compare-preset`, `--car`, `--compare`), and `FAILSAFE_BRAKE` / historical `g_vis` dashboard overlays.
-   - **Feature Reactivation Checklist (Currently Disabled):**
-     - [x] `use_sfcs` (`False`) — reactivate after grounding `sfc_long_fwd_margin` in kinematics and prioritizing lateral expansion.
-     - [x] `w_wall` (`0.0`) — reactivate speed-dependent cubic wall cushion.
-     - [x] `add_obstacles` (`False`) — enable interior circular obstacles to verify SFC avoidance.
-8. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic/pessimistic) with $\beta$ suboptimality-ratio trigger and hysteresis, 2 Hz + validity-interrupt replanning, $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$. *(Revisit unknown-region spline smoothing here.)*
-9. **Forked Track-Maze, Planner Viz & Deferred Stress Tests:** Forked track-maze with promising dead ends, `matplotlib` rendering of D\* path + SFCs + $v_{\text{cap}}$, plus deferred Stage 4 failsafe ladder and exact-penalty horizon-scaling tests.
+7. **Zero-Rebuild MPCC, Coarse Contingency Braking Tail, SFCs & Active Perception *(Done)*:** Geometric LiDAR wedge rasterization, native parametric `ca.bspline` (`opti.parameter(2, M)`, `M = 75`), embedded coarse contingency braking tail (`use_contingency_tail = True`, 10 knots at `0.6 s`), spline-indexed convex polygon SFCs via iterative tangent half-space clipping (`sfc_expansion_mode = "polygon_decomp"`, `K_max = 8`), deceleration-seeded `FAILSAFE_BRAKE` SFC fallback, terminal heading alignment bound (`e_psi_term_max`), physics-coupled delayed-shift active perception, immediate-flush simulation event text log (`SimEventLogger`), `WorldConfig`/`CarConfig`/`VisualConfig` split, multi-car Overlay benchmarking (`--compare-preset`, `--car`, `--compare`), consolidated `viz_components.py` architecture, clickable timeline scrubbing, and greyscale occupancy grid rendering.
+8. **Dual D\* Lite Planner & Dynamic Corridors (`planner.py`):** On-demand inflated obstacle mask, Dual D\* Lite (optimistic `FREE` $\cup$ `UNKNOWN` vs. pessimistic `FREE`-only) with $\beta$ suboptimality-ratio trigger ($C_{\text{opt}} < \beta \cdot C_{\text{safe}}$) and hysteresis, 2 Hz + hard validity-interrupt replanning (asynchronous/interruptible in the target architecture), $M$-point B-spline fitting, every-tick forward SFC extraction (handling interior obstacles), and 1D Kamm-aware $v_{\text{cap}}(\theta)$ where applicable. *(Revisit unknown-region spline smoothing here.)*
+9. **Forked Track-Maze, Planner Viz & Deferred Stress Tests:** Forked track-maze with promising dead ends, `matplotlib` rendering of D\* path + SFCs + $v_{\text{cap}}$, plus deferred failsafe ladder and exact-penalty horizon-scaling tests.
 10. **Hybrid A\* and/or RRT\*:** Kinematically exact paths, 3-point turns, tight recovery maneuvers.
 11. **Reverse Mode:** Cusp-splitting reverse mode (`[-v_rev, 0]`) for dead-end recovery.
-12. **Sim-to-Real Prep:** F1TENTH Gym, EKF/UKF, sensor noise, actuation latency, traction loss, non-uniform time steps, `acados` port.
+12. **Sim-to-Real Prep:** F1TENTH Gym, EKF/UKF state estimation, noisy LiDAR, traction-loss detection/handling, actuation latency calibration, non-uniform time steps (plus optional free-variable $\Delta t_k$ benchmark), and `acados` SQP-RTI port.
+
+---
 
 ## Open Theoretical Question
-- Formal proof eliminating ICS possibility under $v_{\text{cap}}(\theta)$ + terminal alignment bounds assuming accurate kinematics.
+
+This section records unresolved theoretical proofs governing the safety guarantees of the control architecture.
+
+- Formal proof eliminating ICS possibility under the embedded contingency braking tail (or $v_{\text{cap}}(\theta)$) + terminal alignment bounds assuming accurate kinematics.
+
+---
 
 ## Documentation Conventions
+
+This section defines where current implementation notes, future ideas, and stage handoff summaries belong.
+
 - Keep actual current implementation details in `README.md`.
 - Keep future ideas and brainstorming in [`brainstorming.md`](brainstorming.md).
 - When completing a stage and handing off to the next, suggest writing a local `README.md` inside the finished stage folder to consolidate an accurate representation of that stage's implementation, including both implementation details and the updates/upgrades implemented since the previous stage.
 
+---
+
 ## TODO
-- Next up:
-  - **Priority — Finish Stage 7 ASAP:** Wrap up Stage 7 quickly so we can move on and dedicate whole stages to improvements for good documentation.
-  - apply smoothing the reference spline (but only in regions that are already known to the car)
-  - reactivate obstacles, but don't render the obstacles (let LiDAR do that for us)
-    - Currently the obstacles are visable by default, this is a known bug.
-- [ ] `bspline_smooth_iters` (`0`) — reactivate frontier-frozen minimum-curvature spline smoothing. Verify the spline smoothing is working the correct way.
-- Make parser allowed choices depend on centralized lists in the config. For example, in `parser.add_argument("--compare-preset", choices=` choices should depend on the actual presets defined in `config.py`'s `make_comparison_cars()`.
-- Investigate: why does the braking part of the spline prefer to curve inwards instead of staying straight? Maybe it needs a tiebreaker to incentivize path along the spline just a little? But that seems like a bad solution. Is it actually limiting itself by curving in, or is it a more optimal solution than I am imagining?
-- Investigate: now that the racing horizon has been extended to include a braking horizon, for a given MPC solution how do we know if the car's racing speed is limited by the car's kinematics or by the length of the racing horizon or by the length of the braking horizon? How can we approach this mathematically, and how can we determine what is the limiting factor by analyzing the solutions?
-- Investigate: Increase visualization render speed.
+
+Open engineering tasks, investigations, and upgrades organized by implementation topic—ready to be prioritized and folded into upcoming roadmap stages.
+
+### Trajectory Optimization, Braking Tail & Solver
+- Investigate: why does the braking tail prefer to curve inwards instead of staying straight? Maybe it needs a tiny tiebreaker along the spline—or is curving in actually a more optimal solution than intuition suggests?
+- Investigate: now that the racing horizon includes a braking tail, how do we determine mathematically (and from MPC solutions) whether speed is limited by vehicle kinematics, racing horizon length, or braking horizon length?
+- **Unified Racing + Braking Line & Non-Uniform Timesteps Comparison:** Compare a unified racing + braking line against the current configuration. Test fewer solver timesteps, and try keeping the `0.2 s` initial spacing for a few points before switching to longer spacing for upcoming points.
+- **Lap-Closure `FAILSAFE_BRAKE` Non-Convergence Investigation:** Using `SimEventLogger`, investigate non-convergence / `FAILSAFE_BRAKE` events right before closing the mapped loop (`x ≈ 15–27 m`), checking for hard-constraint conflicts or non-convexity around the unmapped gap.
 - **Solver Upgrade — Port to `acados`:** Upgrade from CasADi/IPOPT to `acados` (SQP-RTI) for real-time performance, especially with the added contingency braking knots.
+
+### Reference Spline, SFCs & Active Perception
+- **Frontier-Frozen Minimum-Curvature Spline Smoothing:** Reactivate `bspline_smooth_iters > 0` strictly inside known `FREE` space and verify that the smoothing behavior is mathematically and geometrically correct.
+- **Active Perception Mathematical Grounding:** Investigate the mathematical grounding of `g_vis · (p_k - p_0)` (world-frame displacement vs. spline-local lateral offset) on curving blind corners.
+- **Initial Solver Step SFC Seeding:** Decide how SFC seeds should be placed on the initial solver step when no prior path has been generated yet.
+- **SFC Kinematics & Lateral-First Expansion:** Ground `sfc_long_fwd_margin` in vehicle kinematics (replacing the `20.0 m` margin), prioritize lateral expansion over the tight chassis core on tight curves, and validate behavior near interior obstacles (`add_obstacles = True`).
+
+### Global Planning & Track Design
+- **Track Update for D\* Lite / Reverse Mode:** Update the track so there is an optimistically faster path that turns out to be longer—triggering lap-2 exploration with D\* Lite and causing the car to back up / turn around to abandon the first path once reverse mode is enabled.
+
+### Configuration, Visualization & Testing
+- **Programmatic 3-Circle Footprint:** Derive `circle_offsets` and `circle_radius` programmatically in `config.py` from chassis dimensions (length, width, rear overhang, circle count) instead of hardcoded numeric literals.
+- **Centralize CLI Parser Choices:** Derive `argparse` allowed `choices` directly from centralized config definitions (e.g., `--compare-preset` pulling directly from `make_comparison_cars()` / a shared preset registry in `config.py`).
+- **Visualization Render Speed:** Investigate ways to improve dashboard render speed.
+- **Automated Test Suite & Determinism:** Build a test suite covering visuals, user interaction with visuals, and core algorithm verification. Investigate whether simulations and the IPOPT solver are fully deterministic.
+
+### Theory & Learning Primers
 - **Learning Primer — Smooth Analytical Gradients in IPOPT:** Create a short learning primer explaining why IPOPT requires smooth analytical gradients (and why discrete polygon switching or non-differentiable outer-loop checks break interior-point convergence).
-- **Stage 7 — Active Perception Mathematical Grounding:** Investigate the mathematical grounding of `g_vis · (p_k - p_0)` (world-frame displacement vs. spline-local lateral offset) on curving blind corners.
-- **Stage 7 — SFC Kinematics & Lateral-First Expansion:** Ground `sfc_long_fwd_margin` in vehicle kinematics (replacing the `20.0 m` margin), prioritize lateral expansion over the tight chassis core on tight curves, and validate near interior obstacles (`add_obstacles = True`).
-- **Stage 7 — Programmatic 3-Circle Footprint:** Derive `circle_offsets` and `circle_radius` programmatically in `config.py` from chassis dimensions (length, width, rear overhang, circle count) instead of hardcoded numeric literals.
-- **Stage 7 — Initial Solver Step SFC Seeding:** Decide how SFC seeds should be placed on the initial solver step when no prior path has been generated yet.
-- **Stage 7 — Feature Reactivation Checklist:** Once the SFC fixes land, reactivate and verify each disabled toggle listed under Stage 7 above (`use_sfcs`, `bspline_smooth_iters`, `w_wall`, `add_obstacles`).
-- **Stage 7 — Lap-Closure `FAILSAFE_BRAKE` Non-Convergence Investigation (Post-SFC):** Event logging is now implemented; after reactivating SFCs (`use_sfcs = True`), investigate the non-convergence / `FAILSAFE_BRAKE` event right before closing the mapped loop (`x ≈ 15–27 m`), checking for hard-constraint conflicts or non-convexity around the unmapped gap.
-- **Unified Racing + Braking Line & Non-Uniform Timesteps Comparison:** Compare a unified racing + braking line with the current configuration. See if we can also do it with fewer solver timesteps, and try keeping the `0.2 s` initial spacing for a few points before switching to longer spacing for upcoming points.
-- **Track Update for D\* Lite / Reverse Mode:** Update the track so there is an optimistically faster path that turns out to be longer. That way with D\* there will be exploration on lap 2 as well, and when the car is allowed to go into reverse, it will back up / turn around to terminate exploration of the first path because the second path is so promising.
-- Implement testcases suite so that we know when features break down. Visuals, user input to visuals, as well as traditional algorithm verification testcases. Also, investigate: are the simulations deterministic? Is the IPOPT solver deterministic?
