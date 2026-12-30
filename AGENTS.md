@@ -1,5 +1,8 @@
 # Agent Instructions
 
+## Communication
+- Do not present a quiz, instead let the user respond as free response.
+
 ## TODO Tracking
 - Do **not** put `TODO` comments in source code.
 - Record all `TODO` items in the `## TODO` section of `README.md` instead.
