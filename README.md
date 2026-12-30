@@ -89,7 +89,8 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 ## TODO
 - Next up:
   - apply smoothing the reference spline (but only in regions that are already known to the car)
-  - reactivate obstacles
+  - reactivate obstacles, but don't render the obstacles (let LiDAR do that for us)
+    - Currently the obstacles are visable by default, this is a known bug.
 - Investigate: why does the braking part of the spline prefer to curve inwards instead of staying straight? Maybe it needs a tiebreaker to incentivize path along the spline just a little? But that seems like a bad solution. Is it actually limiting itself by curving in, or is it a more optimal solution than I am imagining?
 - Investigate: now that the racing horizon has been extended to include a braking horizon, for a given MPC solution how do we know if the car's racing speed is limited by the car's kinematics or by the length of the racing horizon or by the length of the braking horizon? How can we approach this mathematically, and how can we determine what is the limiting factor by analyzing the solutions?
 - **Solver Upgrade — Port to `acados`:** Upgrade from CasADi/IPOPT to `acados` (SQP-RTI) for real-time performance, especially with the added contingency braking knots.

@@ -25,7 +25,7 @@ class WorldConfig:
 
     # Track selection: "wide_circuit", "blind_loop", "dead_end", "rectangle", "figure8"
     track_type: str = "wide_circuit"
-    add_obstacles: bool = False                # Stage 7: expose interior circular obstacles toggle
+    add_obstacles: bool = True                 # Stage 7: expose interior circular obstacles toggle
 
     # Simulation clock
     dt: float = 0.2                            # [s]
