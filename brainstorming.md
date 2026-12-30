@@ -33,4 +33,6 @@
 
 ---
 
-Move the sim save and log files to a dedicated repo folder
+- Move the sim save and log files to a dedicated repo folder
+
+- Fix pylance errors in the python files
