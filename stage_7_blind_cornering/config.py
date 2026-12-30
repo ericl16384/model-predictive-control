@@ -178,13 +178,18 @@ class SimConfig:
         )
 
     @property
+    def total_horizon_knots(self) -> int:
+        """Total NLP knots across the racing horizon and active contingency braking tail."""
+        return self.horizon + (self.contingency_knots if self.use_contingency_tail else 0)
+
+    @property
     def w_wall_lin(self) -> float:
-        return self.wall_slack_margin * self.horizon * self.w_prog * self.max_speed
+        return self.wall_slack_margin * self.total_horizon_knots * self.w_prog * self.max_speed
 
     @property
     def w_ics_lin(self) -> float:
-        return self.ics_slack_margin * self.horizon * self.w_prog * self.max_speed
+        return self.ics_slack_margin * self.total_horizon_knots * self.w_prog * self.max_speed
 
     @property
     def w_term_align_lin(self) -> float:
-        return self.term_align_slack_margin * self.horizon * self.w_prog * self.max_speed
+        return self.term_align_slack_margin * self.total_horizon_knots * self.w_prog * self.max_speed

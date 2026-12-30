@@ -31,7 +31,7 @@ Using only line-of-sight 2D LiDAR perception and onboard state estimation (fusin
 - **Unified Always-Feasible Solver & Exact-Penalty Guarantee:**
   - Single `KinematicMPCC` solver every tick: physical/actuator constraints are hard; environmental/safety constraints (walls/SFCs, Anti-ICS/$v_{\text{cap}}$, Kamm's circle) are softened with non-negative slacks.
   - Crash mitigation: $J_{\text{col}} = \sum_{k=1}^N (w_{\text{wall,lin}} s_{\text{wall},k} + w_{\text{imp}} s_{\text{wall},k} v_k^2)$.
-  - **Exact-Penalty Rule:** Never hardcode fixed linear slack weights; derive them dynamically in `SimConfig` from horizon-scaled progress reward (`margin * N * w_prog * max_speed`).
+  - **Exact-Penalty Rule:** Never hardcode fixed linear slack weights; derive them dynamically in `SimConfig` from total horizon-scaled progress reward (`margin * (N + N_b) * w_prog * max_speed`, via `total_horizon_knots` when the contingency braking tail is active).
 - **Numerical Failsafe Ladder:** Never command `opti.debug.value`. Tick $n+1$: shifted control from tick $n$; Tick $n+2+$: **Failsafe Braking** — Kamm-limited braking + arc-length-tracked pure-pursuit steering (`compute_failsafe_brake_control`). Retry nominal MPC every tick. *(Terminology: **Emergency Braking** is reserved for ICS situations where MPC minimizes impact kinetic energy / crash damage.)*
 - **Perception & World (`world.py` — Done through Stage 6, upgraded in Stage 7):**
   - Consolidated track/wall/obstacle generators (`wide_circuit`, `blind_loop`, `dead_end`, `rectangle`, `figure8`). Expose `add_obstacles: bool` in `SimConfig`.
