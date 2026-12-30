@@ -46,3 +46,13 @@ However, why use a spline for this? I only thought to use a spline because of I 
 
 ### Backward Integration Alternative (Added Idea)
 Instead of forward-integrating from $v_N$ with an artificial "braking = 0 when over-friction" rule (which can keep speed high past a kink and leave residual speed at $\theta_{\text{frontier}}$), **backward-integrate** from $v(\theta_{\text{frontier}}) = 0$ along the braking spline under Kamm's circle to compute the maximum safe entry speed $v_{\text{entry,max}}$. This avoids the zero-braking edge case and yields a clean violation metric: $\max(0,\; v_N - v_{\text{entry,max}})$.
+
+---
+
+---
+
+Update the track so there's an optimistically faster path that turns out to be longer. That way with D* there will be exploration on lap 2 also. And when the car is allowed to go into reverse, it will back up / turn around to terminate exploration of the first path because the second path is so promising.
+
+Compare a unified racing + braking line with the current configuration. See if we can also do it with less solver timesteps. Also, try keeping the 0.2 s initial spacing for a few points, then use a longer spacing for upcoming points.
+
+Importantly, try to finish stage 7 ASAP so we can move on and dedicate whole stages to improvements for good documentation.
