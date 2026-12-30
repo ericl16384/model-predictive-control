@@ -28,4 +28,9 @@
 
 ---
 
+## Interactive Spline Track Editor
+- Build an interactive tool (e.g., draggable spline control points and optional corridor half-width handles) to manually design, visually inspect, and export multi-branch track definitions (centerline splines + `hw_left`/`hw_right` profiles) directly into `world.py` or a loadable track file.
+
+---
+
 Move the sim save and log files to a dedicated repo folder
