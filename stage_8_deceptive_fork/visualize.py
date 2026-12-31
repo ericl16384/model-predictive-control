@@ -343,6 +343,7 @@ def animate_results(
         map_ctx.vis_grad,
         car_art.trail,
         *([map_ctx.center_line] if map_ctx.center_line is not None else []),
+        *map_ctx.branch_center_lines,
         map_ctx.bspline_line,
         map_ctx.proj_link,
         car_art.hz_dots,
@@ -355,7 +356,6 @@ def animate_results(
         car_art.car_patch,
         *map_ctx.circle_patches,
         map_ctx.lidar_hits,
-        map_legend,
     ]
     all_artists = [
         hud_text,
@@ -915,7 +915,6 @@ def animate_comparison(
         *[c.hz_hue for c in ov_cars],
         *[c.tail for c in ov_cars],
         *[c.car_patch for c in ov_cars],
-        ov_legend,
     ]
     common_artists = [
         hud_text,
@@ -968,6 +967,7 @@ def animate_comparison(
     def apply_view_state(redraw: bool = True):
         is_ov = play["mode"] == "overlay"
         ax_map_overlay.set_visible(is_ov)
+        ov_legend.set_visible(is_ov)
         for art in overlay_artists:
             art.set_visible(is_ov)
         if tiled_enabled:
