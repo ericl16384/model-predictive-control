@@ -478,9 +478,9 @@ def compile_multi_branch_walls(
     return polylines
 
 
-def generate_deceptive_fork(n_points: int = 1600, add_obstacles: bool = False) -> dict:
+def generate_simple_forked_track(n_points: int = 1600, add_obstacles: bool = False) -> dict:
     """
-    Stage 8 Phase 1 deceptive forked track (simple smooth uniform default):
+    Stage 8 Phase 1 simple forked track (renamed from `deceptive_fork`):
     - Uniform 12.0 m path width (hw_left = hw_right = 6.0 m) on both branches.
     - Four evenly distributed horizontal straights at y = 0, 24, 48, 72 m (12.0 m island gaps).
     - Uniform corner/hairpin centerline radius R = 12.0 m.
@@ -560,9 +560,192 @@ def generate_deceptive_fork(n_points: int = 1600, add_obstacles: bool = False) -
     }
 
 
+def generate_forked_track(n_points: int = 1800, add_obstacles: bool = True) -> dict:
+    """
+    Stage 8 Phase 2 varied deceptive forked track (`forked_track`):
+    - Same two-branch deceptive-fork topology as `simple_forked_track`, authored as smooth C2
+      uniform cubic B-splines.
+    - Strictly horizontal bottom starting straight along y = 0.0 (collinear control points).
+    - All other legs (lower-infield, upper-infield, top, West return, and East shortcut) are
+      curved/tilted so none are strictly horizontal or vertical.
+    - Smooth symmetric & asymmetric width variation around nominal 12.0 m (hw in [4.8, 7.2] m).
+    - Visible interior island walls (>= 1.0 m thickness; well over 4 m away from Y-junction tips).
+    - Optional off-center circular obstacles placed via spline-normal offsets (`add_obstacles = True`).
+    """
+    # Branch 1 closed uniform cubic B-spline control points (CCW, long 3-hairpin switchback loop)
+    b1_ctrl = np.array([
+        # Bottom starting straight: strictly collinear along y = 0.0 (heading East)
+        [16.0, 0.0],
+        [32.0, 0.0],
+        [48.0, 0.0],
+        [64.0, 0.0],
+        [80.0, 0.0],
+        [96.0, 0.0],
+        [112.0, 0.0],
+        # East hairpin (tilted gently outward/North)
+        [130.0, 1.5],
+        [139.0, 13.0],
+        [131.0, 25.0],
+        # Lower-infield wave (West, non-horizontal)
+        [112.0, 24.5],
+        [92.0, 30.0],
+        [72.0, 23.0],
+        [52.0, 29.0],
+        [38.0, 28.0],
+        # West-infield hairpin (shifted slightly East to clear bowed West return)
+        [25.0, 34.0],
+        [25.0, 47.0],
+        [39.0, 52.0],
+        # Upper-infield wave (East, non-horizontal & tilted slightly North)
+        [56.0, 49.0],
+        [76.0, 56.5],
+        [98.0, 49.5],
+        [116.0, 54.0],
+        # Upper-East hairpin
+        [134.0, 59.0],
+        [135.0, 72.5],
+        [118.0, 77.5],
+        # Top arched wave (West, non-horizontal)
+        [96.0, 82.0],
+        [72.0, 76.5],
+        [48.0, 82.5],
+        [24.0, 77.5],
+        # West return (smoothly bowed outward, non-vertical)
+        [3.0, 70.0],
+        [-5.0, 50.0],
+        [2.0, 31.0],
+        [-4.0, 14.0],
+        [4.0, 2.0],
+    ], dtype=np.float64).T  # shape (2, M1)
+
+    m1 = b1_ctrl.shape[1]
+    b1_ctrl_ext = np.hstack([b1_ctrl, b1_ctrl[:, :3]])
+    u1 = np.linspace(0.0, float(m1), n_points, endpoint=False)
+    pos1, dpos1, _ = eval_uniform_cubic_bspline_2d(b1_ctrl_ext, u1)
+    wp1 = pos1.T
+    tan1_norm = np.hypot(dpos1[0], dpos1[1]) + 1e-12
+    nrm1 = np.column_stack([-dpos1[1] / tan1_norm, dpos1[0] / tan1_norm])
+
+    closed1 = np.vstack([wp1, wp1[0]])
+    seg1 = np.hypot(np.diff(closed1[:, 0]), np.diff(closed1[:, 1]))
+    s1 = np.concatenate(([0.0], np.cumsum(seg1[:-1])))
+    len1 = float(np.sum(seg1))
+
+    # Locate exact bottom-straight point (~x = 104, y = 0) and top-merge point (~x = 114)
+    # on Branch 1 so Branch 2 joins tangentially at both ends.
+    fork_idx = int(np.argmin((wp1[:, 0] - 104.0) ** 2 + (wp1[:, 1] - 0.0) ** 2))
+    merge_idx = int(np.argmin((wp1[:, 0] - 114.0) ** 2 + (wp1[:, 1] - 78.0) ** 2))
+    p_fork = wp1[fork_idx]
+    t_fork = dpos1[:, fork_idx] / (np.hypot(dpos1[0, fork_idx], dpos1[1, fork_idx]) + 1e-12)
+    p_merge = wp1[merge_idx]
+    t_merge = dpos1[:, merge_idx] / (np.hypot(dpos1[0, merge_idx], dpos1[1, merge_idx]) + 1e-12)
+
+    # Branch 2 open uniform cubic B-spline control points (East curved shortcut, non-vertical)
+    b2_ctrl = np.array([
+        p_fork - 12.0 * t_fork,
+        p_fork,
+        p_fork + 12.0 * t_fork,
+        [136.0, 0.5],
+        [156.0, 4.5],
+        [167.0, 18.0],
+        [162.0, 38.0],
+        [170.0, 56.0],
+        [158.0, 72.0],
+        [140.0, 78.5],
+        p_merge - 12.0 * t_merge,
+        p_merge,
+        p_merge + 12.0 * t_merge,
+    ], dtype=np.float64).T  # shape (2, M2)
+
+    m2 = b2_ctrl.shape[1]
+    n_b2 = max(400, n_points // 3)
+    u2 = np.linspace(0.0, float(m2 - 3), n_b2, endpoint=True)
+    pos2, dpos2, _ = eval_uniform_cubic_bspline_2d(b2_ctrl, u2)
+    wp2 = pos2.T
+    tan2_norm = np.hypot(dpos2[0], dpos2[1]) + 1e-12
+    nrm2 = np.column_stack([-dpos2[1] / tan2_norm, dpos2[0] / tan2_norm])
+
+    seg2 = np.hypot(np.diff(wp2[:, 0]), np.diff(wp2[:, 1]))
+    s2 = np.concatenate(([0.0], np.cumsum(seg2)))
+    len2 = float(np.sum(seg2))
+
+    # Smooth symmetric & asymmetric width variation around nominal 6.0 m half-width (clamped to [4.8, 7.2] m)
+    phi1 = 2.0 * np.pi * s1 / len1
+    hw1_l = np.clip(6.0 + 0.7 * np.sin(3.0 * phi1 + 0.4) + 0.4 * np.cos(5.0 * phi1), 4.8, 7.2)
+    hw1_r = np.clip(6.0 - 0.6 * np.sin(2.0 * phi1 - 0.3) + 0.5 * np.cos(4.0 * phi1 + 0.8), 4.8, 7.2)
+
+    # Match Branch 1 half-widths at both junctions so outer walls transition with zero notch
+    t2 = s2 / max(len2, 1e-6)
+    base2_l = (1.0 - t2) * hw1_l[fork_idx] + t2 * hw1_l[merge_idx]
+    base2_r = (1.0 - t2) * hw1_r[fork_idx] + t2 * hw1_r[merge_idx]
+    phi2 = np.pi * t2
+    hw2_l = np.clip(base2_l + 0.9 * np.sin(2.0 * phi2) * np.sin(phi2), 4.8, 7.2)
+    hw2_r = np.clip(base2_r - 0.7 * np.sin(2.0 * phi2) * np.sin(phi2) + 0.5 * np.sin(phi2), 4.8, 7.2)
+
+    branches = [
+        {
+            "name": "primary_long",
+            "waypoints": wp1,
+            "hw_left": hw1_l,
+            "hw_right": hw1_r,
+            "periodic": True,
+        },
+        {
+            "name": "east_shortcut",
+            "waypoints": wp2,
+            "hw_left": hw2_l,
+            "hw_right": hw2_r,
+            "periodic": False,
+        },
+    ]
+
+    wall_polylines = compile_multi_branch_walls(branches, grid_res=0.20, simplify_tol=0.03)
+
+    if add_obstacles:
+        obs_list = []
+
+        def _place_obs(pts, nrms, s_arr, s_target, frac_offset, radius, hw_l, hw_r):
+            idx = int(np.argmin(np.abs(s_arr - s_target)))
+            lat_limit = hw_l[idx] if frac_offset >= 0.0 else hw_r[idx]
+            lat = frac_offset * max(0.0, lat_limit - radius)
+            cx = float(pts[idx, 0] + lat * nrms[idx, 0])
+            cy = float(pts[idx, 1] + lat * nrms[idx, 1])
+            obs_list.append([cx, cy, float(radius)])
+
+        # 1. Bottom straightaway past start (left of centerline)
+        _place_obs(wp1, nrm1, s1, 76.0, 0.72, 1.7, hw1_l, hw1_r)
+        # 2. Lower-infield wave (off-center toward outer/left side)
+        _place_obs(wp1, nrm1, s1, 198.0, 0.75, 1.8, hw1_l, hw1_r)
+        # 3. Upper-infield wave (off-center toward right side)
+        _place_obs(wp1, nrm1, s1, 326.0, -0.75, 1.8, hw1_l, hw1_r)
+        # 4. Top arched wave (off-center toward right/outer side)
+        _place_obs(wp1, nrm1, s1, 456.0, -0.78, 1.9, hw1_l, hw1_r)
+        # 5. East curved shortcut (off-center toward right/outer side)
+        _place_obs(wp2, nrm2, s2, 0.50 * len2, -0.75, 1.7, hw2_l, hw2_r)
+
+        obstacles = np.array(obs_list, dtype=np.float64)
+    else:
+        obstacles = np.zeros((0, 3), dtype=np.float64)
+
+    # Bottom straight starts near x ~ 16; start_s ~ 32 places car around x ~ 48, y = 0.0 heading East
+    return {
+        "waypoints": wp1,
+        "periodic": True,
+        "hw_left": hw1_l,
+        "hw_right": hw1_r,
+        "obstacles": obstacles,
+        "start_s": 32.0,
+        "start_lat_offset": 0.0,
+        "branches": branches,
+        "wall_polylines": wall_polylines,
+    }
+
+
 def build_track(cfg: SimConfig) -> dict:
-    if cfg.track_type == "deceptive_fork":
-        return generate_deceptive_fork(add_obstacles=cfg.add_obstacles)
+    if cfg.track_type == "forked_track":
+        return generate_forked_track(add_obstacles=cfg.add_obstacles)
+    if cfg.track_type == "simple_forked_track":
+        return generate_simple_forked_track(add_obstacles=cfg.add_obstacles)
     if cfg.track_type == "wide_circuit":
         return generate_wide_circuit(add_obstacles=cfg.add_obstacles)
     if cfg.track_type == "blind_loop":

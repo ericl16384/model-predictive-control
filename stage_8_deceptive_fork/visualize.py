@@ -238,7 +238,16 @@ def animate_results(
         map_ctx.lidar_hits,
         *([map_ctx.circle_patches[0]] if map_ctx.circle_patches else []),
     ]
-    map_legend = ax_map.legend(handles=map_legend_handles, loc="upper right", fontsize=7.2, ncol=2, framealpha=0.88)
+    map_legend = ax_map.legend(
+        handles=map_legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.02),
+        fontsize=6.8,
+        ncol=4,
+        framealpha=0.90,
+        columnspacing=0.9,
+        handletextpad=0.45,
+    )
     map_legend.set_zorder(9)
 
     # Right column: 4 stacked telemetry plots
@@ -675,7 +684,13 @@ def animate_comparison(
     ax_map_overlay.grid(True, alpha=0.25)
     ax_map_overlay.set_xlabel("x [m]")
     ax_map_overlay.set_ylabel("y [m]")
-    ov_legend = ax_map_overlay.legend(loc="upper right", fontsize=7.4, ncol=min(n_cars, 3), framealpha=0.88)
+    ov_legend = ax_map_overlay.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        fontsize=7.2,
+        ncol=min(n_cars + 1, 4),
+        framealpha=0.90,
+    )
     ov_legend.set_zorder(9)
 
     # --- Tiled Separate-Worlds Axes (Deprecated: constructed only when enable_tiled_view=True) ---
@@ -1265,8 +1280,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
     parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
     parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
-    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, deceptive_fork, blind_loop, dead_end, rectangle, figure8")
-    parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit")
+    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, forked_track, simple_forked_track, blind_loop, dead_end, rectangle, figure8")
+    parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit / forked_track")
     parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
     parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
     parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")

@@ -1,8 +1,10 @@
-# Stage 8 Plan — Deceptive Forked Track (`world.py`)
+# Stage 8 Plan — Deceptive Forked Tracks (`world.py`)
 
 ## Goal & Design Intent
 
-Introduce a new selectable `track_type = "deceptive_fork"` while keeping `"wide_circuit"` intact for Stage 7 regression comparisons.
+Introduce two selectable forked tracks while keeping `"wide_circuit"` intact for Stage 7 regression comparisons:
+- **`simple_forked_track`** *(renamed from `deceptive_fork`, Phase 1)*: Uniform 12.0 m width, evenly spaced horizontal legs, smooth circular arcs, and unobstructed roads — serves as the clean geometric baseline.
+- **`forked_track`** *(Phase 2)*: Visually varied version of the same two-branch deceptive-fork topology with a strictly horizontal bottom starting straight, smoothly curving/angled non-horizontal and non-vertical remaining paths, smooth width variation, interior circular obstacles (toggleable via `add_obstacles`), and visible interior island walls (minimum thickness ≥ 1.0 m).
 
 The track is designed to contain two paths connecting the bottom straightaway back to the top horizontal straight:
 - One path appears optimistically faster/shorter from early line-of-sight inspection, yet hides extra distance/switchbacks around blind hairpins.
@@ -10,13 +12,13 @@ The track is designed to contain two paths connecting the bottom straightaway ba
 
 To support this cleanly without introducing third-party geometry dependencies (only `numpy` and `matplotlib` are installed), Stage 8 generalizes track wall representation from a single `(left, right)` ribbon to a **multi-spline definition compiled into unified wall polylines and linear wall segments**.
 
-### Phasing Note (Simple Smooth Default First)
-- **Phase 1 — Simple Smooth Default:** Implement and visualize the uniform-width (12.0 m), evenly spaced, smooth-arc layout defined below first.
-- **Phase 2 — Curvy / Less-Uniform Refinement *(Deferred)*:** Only **after** the simple smooth default map is completed and visually verified, update the splines to make the track a little more curvy and less uniform. Do not apply curvy or non-uniform edits until Phase 1 is ready.
+### Phasing Note
+- **Phase 1 — `simple_forked_track` *(Done, renamed from `deceptive_fork`)*:** Uniform-width (12.0 m), evenly spaced, smooth-arc baseline.
+- **Phase 2 — `forked_track` *(Active)*:** Smooth $C^2$ cubic B-spline variant with varied road width, non-horizontal/non-vertical paths (except the bottom starting straight), circular obstacles, and ≥ 1.0 m visible island walls.
 
 ---
 
-## Track Geometry (Two Unioned Spline Branches)
+## Track Geometry — Phase 1: `simple_forked_track` (Two Unioned Spline Branches)
 
 ### Uniform Path Width, Spacing & Radii
 - **Path width:** Entire track uses **12.0 m wide paths** (`hw_left = 6.0 m`, `hw_right = 6.0 m` on both branches).
@@ -50,6 +52,26 @@ Fork-to-merge distance along Branch 2 ≈ **133.7 m** (full shortcut lap ≈ **4
 
 ---
 
+## Track Geometry — Phase 2: `forked_track`
+
+A visually varied version of `simple_forked_track` preserving the same two-branch deceptive-fork topology:
+- **Bottom starting straight (strictly horizontal):** Authored with collinear, equally spaced cubic B-spline control points along `y = 0.0` heading East, with the start pose placed ~1/3 down the straightaway.
+- **All other paths non-horizontal / non-vertical:** Branch 1 (primary reference spline, periodic, long 3-hairpin switchback loop) and Branch 2 (non-reference East shortcut connector, open) are evaluated from $C^2$ uniform cubic B-splines whose remaining legs wave/tilt smoothly across the infield, top return, West return, and East shortcut so no path except the bottom starting straight is strictly horizontal or vertical.
+- **Smooth width variation:** Nominal `12.0 m` road width modulated smoothly (both symmetric and asymmetric shifts) with half-widths clamped to `[4.8, 7.2] m` (total road width ~`9.6–14.4 m`), keeping fork/merge overlaps clean.
+- **Interior circular obstacles (`add_obstacles = True`):** Off-center circular obstacles (`r ≈ 1.6–1.9 m`) placed in wide sections directly from spline-normal offsets so every obstacle stays cleanly inside the road, well clear of the start pose, and leaves generous passable width on the opposite side.
+- **Visible island walls:** Minimum wall/island thickness ≥ `1.0 m` everywhere (targeting ≥ `3.0 m` between adjacent ribbons away from the two Y-junction tips).
+
+---
+
+## Visualization Update (Map Legend Placement)
+
+Move the map legend vertically **above** the topmost rendered cells of the map axes so it never obscures occupancy grid cells, track walls, or trajectories:
+- **Single-car dashboard (`animate_results`):** `loc="lower center"`, `bbox_to_anchor=(0.5, 1.02)`, compact multi-column layout (`ncol=4`, `fontsize=6.8`).
+- **Multi-car Overlay dashboard (`animate_comparison`):** `loc="lower center"`, `bbox_to_anchor=(0.5, 1.01)`, `ncol=min(n_cars + 1, 4)`, `fontsize=7.2`.
+- Verify HUD/legend/map vertical spacing via offscreen renders so nothing overlaps or clips.
+
+---
+
 ## Multi-Spline Representation & Wall Union Architecture (`world.py`)
 
 Keep track definitions authoring-friendly as **sets of splines**, then compile them into unified wall geometry:
@@ -71,34 +93,46 @@ Keep track definitions authoring-friendly as **sets of splines**, then compile t
 
 | File | Planned Update |
 |---|---|
-| `world.py` | Add `generate_deceptive_fork()` returning Branch 1 as primary spline + `branches` + compiled `wall_polylines`. Update `build_track()` for `track_type = "deceptive_fork"`. Update `build_wall_segments(track)` to consume `wall_polylines` when present (preserving `left`/`right` fallback for existing single-ribbon tracks). Update `OccupancyGrid.from_track()` to compute bounding boxes over all `wall_polylines`. |
+| `world.py` | Rename `generate_deceptive_fork()` → `generate_simple_forked_track()` and add `generate_forked_track()` (both returning Branch 1 as primary spline + `branches` + compiled `wall_polylines`). Update `build_track()` for `simple_forked_track` and `forked_track`. Keep `track_wall_points()`, `build_wall_segments(track)`, and `OccupancyGrid.from_track()` supporting `wall_polylines` with `left`/`right` fallback. |
 | `sim.py` | No multi-branch collision hacks needed: `LidarSensor` and `compute_min_clearance()` already operate directly on `(wall_P, wall_Q)` from `build_wall_segments(track)`. Verify start pose placement on the bottom straightaway and initial footprint clearing. |
-| `save_load.py` | Serialize/deserialize optional `wall_polylines` (and secondary branch centerlines if needed) in `.npz` checkpoints with backward compatibility for Stage 7 checkpoints. |
-| `viz_components.py` | Update `MapContextArtists` to render every polyline in `wall_polylines` when `show_track_outline = True` (falling back to `left`/`right` when absent), and optionally render secondary branch centerlines when `show_track_spline = True`. |
-| `visualize.py` | Compute map `xlim`/`ylim` across all `wall_polylines` (falling back to `left`/`right`). Update `--track` CLI help string to include `deceptive_fork`. |
-| `config.py` | Document `"deceptive_fork"` in `WorldConfig.track_type` comment (keep `"wide_circuit"` or switch default only after verification). |
+| `save_load.py` | Serialize/deserialize optional `wall_polylines` and secondary `branch_centers` in `.npz` checkpoints with backward compatibility for Stage 7 checkpoints. |
+| `viz_components.py` | `MapContextArtists` renders every polyline in `wall_polylines` when `show_track_outline = True` (falling back to `left`/`right` when absent), and secondary branch centerlines when `show_track_spline = True`. |
+| `visualize.py` | Compute map `xlim`/`ylim` across all `wall_polylines` (falling back to `left`/`right`). Move map legend vertically above the topmost rendered cells in both `animate_results()` and `animate_comparison()`. Update `--track` CLI help string for `forked_track` and `simple_forked_track`, and `--obstacles` help for `wide_circuit` / `forked_track`. |
+| `config.py` | Document `"forked_track"` and `"simple_forked_track"` in `WorldConfig.track_type` comment (keep `"wide_circuit"` as default). |
 
 ---
 
 ## Verification Plan
 
 1. **Geometric Sanity Checks (scripted, no MPCC solve required):**
-   - Confirm all compiled `wall_polylines` form properly closed loops with finite coordinates.
-   - Verify no stray interior wall segments block either junction (raycast across both the `(120, 0)` fork opening and the `(120, 72)` top merge).
-   - Verify uniform `12.0 m` path width (`hw_left = hw_right = 6.0 m`) everywhere on both branches.
-   - Verify uniform `12.0 m` edge-to-edge island gaps between all horizontal straights (`y = 0, 24, 48, 72`), between the West straight (`x = 6`) and West-infield hairpin (`x = 18`), and between both East hairpins (`x = 138`) and the vertical shortcut (`x = 150`), with zero self-intersecting or pinched ribbons.
-   - Verify 3-circle vehicle footprint clearance along both Branch 1 and Branch 2 centerlines.
-   - Verify the primary reference spline (`track["center"]`, `track_length`) follows **Branch 1 (long path, ≈ `582.8 m`)** rather than Branch 2 (shortcut lap, ≈ `435.4 m`).
+   - Confirm `simple_forked_track` retains all Phase 1 checks (3 closed loops, 290 segments, uniform 12.0 m width/gaps, `(120, 0)` fork and `(120, 72)` merge clear, Branch 1 ≈ `582.8 m`, Branch 2 ≈ `133.7 m` / `435.4 m` lap).
+   - Confirm `forked_track` compiles into 3 closed, finite `wall_polylines` (outer perimeter + 2 interior islands), with zero stray walls blocking the fork or merge junctions.
+   - Verify `forked_track` bottom starting straight (`x ∈ [32, 96]`) stays strictly horizontal (`max(|y|) < 1e-6`) while every other path exhibits non-trivial transverse variation (not strictly horizontal or vertical).
+   - Verify `forked_track` smooth width variation, visible island wall thickness (≥ `1.0 m` everywhere away from the Y-junction tips), circular obstacle placement/clearance, 3-circle centerline clearance, and Branch 1 > Branch 2 length.
 2. **Visual Inspection:**
-   - Render `deceptive_fork` with `--track deceptive_fork --show-track-outline --show-track-spline` to visually inspect all 3 hairpins, the `(120, 0)` bottom fork, the `(120, 72)` top merge, the Y-junction island tips at `(136.97, 6.0)` and `(136.97, 66.0)`, uniform 12 m island walls, and LiDAR rays seeing into both openings.
+   - Render `forked_track` geometry + obstacles + centerlines + initial LiDAR scan to inspect curvature, width variation, obstacle placement, and visible island walls.
+   - Render single-car (`animate_results`) and multi-car Overlay (`animate_comparison`) dashboard frames offscreen to verify the map legend sits cleanly vertically above the topmost rendered cells with zero overlap on the map or HUD.
 3. **Live Simulation Check:**
-   - Run Stage 8 live simulation on `deceptive_fork` (with `"wide_circuit"` still passing unchanged) confirming the car traverses Branch 1 cleanly, maps both fork openings via LiDAR wedge rasterization, and logs clean event diagnostics.
+   - Run a short headless simulation on `forked_track` (with `add_obstacles = True`) confirming `0` collisions and clean solver convergence.
 
 ---
 
-## Post-Visualization Follow-Up (Phase 2)
+## Phase 2 Status (Verified)
 
-Only **after** the simple smooth default `deceptive_fork` map (Phase 1) is implemented and visually verified:
-- Update the branch splines to make the track a little more curvy and less uniform.
-- Do **not** begin those edits before the uniform smooth default version is ready and reviewed.
+Completed alongside the track rename (`deceptive_fork` → `simple_forked_track`) and map legend repositioning. Final implemented/measured code decisions:
+- **Track generators (`world.py`):** `generate_simple_forked_track()` (renamed from `generate_deceptive_fork()`) and `generate_forked_track()`. Both return 3 closed, finite `wall_polylines` (outer perimeter + 2 interior islands).
+- **`simple_forked_track`:** 290 wall segments; uniform `12.0 m` width and gaps; Branch 1 = `582.79 m`, Branch 2 = `133.70 m` (`435.40 m` implied full shortcut lap).
+- **`forked_track`:** 535 wall segments; bounding box `x ∈ [-8.67, 172.85]`, `y ∈ [-6.68, 86.80]`.
+  - **Bottom starting straight:** collinear cubic B-spline control points along `y = 0.0` (`max |y| = 0.000e+00 m` across `x ∈ [35, 95]`), start at `(64.00, 0.00)`, `psi = 0.000 deg`.
+  - **Non-horizontal / non-vertical remaining legs:** lower-infield `y_ptp = 3.35 m`, upper-infield `y_ptp = 3.62 m`, top `y_ptp = 2.26 m`, West return `x_ptp = 3.03 m`, East shortcut `x_ptp = 3.21 m`.
+  - **Branch lengths:** Branch 1 (primary reference spline) = `586.20 m` (fork-to-merge `305.69 m`); Branch 2 (East shortcut) = `167.76 m` (`448.27 m` implied full shortcut lap).
+  - **Exact junction matching:** Branch 2 evaluates on `u2 ∈ [0, M2 - 3]` with `±12 m` tangent control arms at `p_fork` and `p_merge` and blends its `hw_left`/`hw_right` linearly between Branch 1's exact junction half-widths to eliminate outer-wall notches.
+  - **Smooth width variation:** Branch 1 `hw_left ∈ [4.90, 7.10] m`, `hw_right ∈ [5.01, 6.93] m` (total width `10.79–13.71 m`); Branch 2 `hw_left ∈ [5.34, 6.70] m`, `hw_right ∈ [4.97, 6.15] m` (total width `11.05–11.75 m`).
+  - **Island wall thickness:** Minimum thickness (skip 8 m along perimeter) = `5.88 m` (Island A) and `4.81 m` (Island B); minimum gap between the two islands = `10.79 m` (skip 2 m near Y-junction tips = `1.99 m` / `1.45 m`, exceeding the `1.0 m` requirement everywhere).
+  - **Circular obstacles (`add_obstacles = True`):** 5 off-center obstacles (`r = 1.70–1.90 m`) placed along Branch 1 and Branch 2 via spline-normal offsets (`edge-to-nearest-wall = 0.89–1.21 m`; start-pose 3-circle clearance = `4.47 m`).
+  - **Centerline 3-circle wall clearance:** Branch 1 = `3.725 m`, Branch 2 = `3.932 m`.
+- **Map legend placement (`visualize.py`):**
+  - Single-car `animate_results()`: `loc="lower center", bbox_to_anchor=(0.5, 1.02), fontsize=6.8, ncol=4, framealpha=0.90, columnspacing=0.9, handletextpad=0.45`.
+  - Comparison Overlay `animate_comparison()`: `loc="lower center", bbox_to_anchor=(0.5, 1.01), fontsize=7.2, ncol=min(n_cars + 1, 4), framealpha=0.90`.
+  - Visually verified offscreen on both dashboards with zero overlap against the map cells or HUD.
 
