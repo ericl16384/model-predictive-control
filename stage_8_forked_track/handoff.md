@@ -17,10 +17,11 @@ mpc.py             -> Zero-rebuild CasADi/IPOPT KinematicMPCC + contingency brak
 [planner.py]       -> PLANNED in Stage 9 (Dual D* Lite, inflated mask, spline fit, SFCs)
 sim.py             -> Single-car and multi-car live/offline simulation loops & event logging
 viz_components.py  -> Reusable artists (multi-polyline walls & branches), grid replayer, TimelineScrubber
-visualize.py       -> Single-car and Overlay comparison dashboards, CLI entry point
+visualize.py       -> Matplotlib single-car and Overlay comparison dashboards, CLI entry point
+visualize_web.py   -> Localhost HTML5 Canvas single-car and Overlay comparison dashboards, CLI entry point
 ```
 
-Active chain: `config.py` → `world.py` / `save_load.py` / `mpc.py` → `sim.py` → `viz_components.py` / `visualize.py`.  
+Active chain: `config.py` → `world.py` / `save_load.py` / `mpc.py` → `sim.py` → `viz_components.py` / `visualize.py` / `visualize_web.py`.  
 Stage 9 inserts `planner.py` between `world.py` / `save_load.py` / `mpc.py` and `sim.py`.
 
 ### Stage 8 Upgrades Since Stage 7
