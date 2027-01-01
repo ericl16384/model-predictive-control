@@ -132,7 +132,9 @@ Open engineering tasks, investigations, and upgrades organized by implementation
 - **Programmatic 3-Circle Footprint:** Derive `circle_offsets` and `circle_radius` programmatically in `config.py` from chassis dimensions (length, width, rear overhang, circle count) instead of hardcoded numeric literals.
 - **Centralize CLI Parser Choices:** Derive `argparse` allowed `choices` directly from centralized config definitions (e.g., `--compare-preset` pulling directly from `make_comparison_cars()` / a shared preset registry in `config.py`).
 - **Visualization Render Speed:** Investigate ways to improve dashboard render speed.
-- **Automated Test Suite & Determinism:** Build a test suite covering visuals, user interaction with visuals, and core algorithm verification. Investigate whether simulations and the IPOPT solver are fully deterministic.
+- **PR #2 Fix — `visualize_web.py` Query Parameter Validation:** Handle invalid integer query parameters (`frame`, `focus`, `trail`, e.g., `/api/frame?frame=abc`) with HTTP `400 Bad Request` instead of raising an unhandled `ValueError` that drops the connection (`RemoteDisconnected`), and reject/clamp negative `trail` values.
+- **PR #2 Fix — `visualize_web.py` Timeline Scrubbing Listeners & Resume HUD Refresh:** Deduplicate `window` `mousemove` and `mouseup` listeners by moving them outside the 4-canvas loop (so dragging does not fire 4× `/api/frame` requests per move), and issue a `fetchFrame(true)` on `mouseup` so the `[PAUSED]` HUD tag clears immediately when resuming.
+- **Automated `pytest` Suite & Determinism:** Build an automated `pytest` suite starting with `visualize_web.py` endpoint/edge-case tests and expanding to visuals, user interaction with visuals, and core algorithm verification. Investigate whether simulations and the IPOPT solver are fully deterministic.
 
 ### Theory & Learning Primers
 - **Learning Primer — Smooth Analytical Gradients in IPOPT:** Create a short learning primer explaining why IPOPT requires smooth analytical gradients (and why discrete polygon switching or non-differentiable outer-loop checks break interior-point convergence).
