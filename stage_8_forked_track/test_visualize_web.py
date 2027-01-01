@@ -195,6 +195,34 @@ class TestVisualizeWeb(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_no_white_flash_occ_image_fallback_and_preloading(self) -> None:
+        html = vw._DASHBOARD_HTML
+        self.assertIn("lastReadyOccBySlot", html)
+        self.assertIn("resolveOccImage(", html)
+        self.assertIn("preloadFrameOccImages(data)", html)
+        self.assertIn("play.fetchSeq", html)
+        self.assertIn('occSlotKey: "single"', html)
+        self.assertIn('occSlotKey: "overlay"', html)
+        self.assertIn("occSlotKey: `tile-${i}`", html)
+        # Ensure fallback returns last ready image for the slot while a new PNG decodes.
+        resolve_section = html.split("function resolveOccImage(", 1)[1].split("function buildSingleLegendItems", 1)[0]
+        self.assertIn("lastReadyOccBySlot.set(slotKey", resolve_section)
+        self.assertIn("lastReadyOccBySlot.get(slotKey)", resolve_section)
+        # Ensure fetchFrame awaits occupancy image preloading before assigning lastFrameData.
+        fetch_section = html.split("async function fetchFrame(", 1)[1].split("// Timeline scrubbing", 1)[0]
+        self.assertLess(fetch_section.index("await preloadFrameOccImages(data)"), fetch_section.index("lastFrameData = data"))
+
+    def test_visualize_web_has_no_matplotlib_import(self) -> None:
+        import subprocess
+
+        code = (
+            f"import sys; sys.path.insert(0, {str(STAGE_DIR)!r}); "
+            "import visualize_web; "
+            "assert 'matplotlib' not in sys.modules, 'visualize_web should not import matplotlib'"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

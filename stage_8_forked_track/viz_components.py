@@ -1,38 +1,53 @@
 """
-Reusable Stage 7 visualization components shared by `visualize.py` dashboards:
+Matplotlib-specific visualization components for `visualize.py`:
 - Resize-safe `_SafeTextBox` widget
-- Source metadata/array adapters and car identity resolution
-- Color, optimal grid layout, polygon deduplication, geometry, and segment helpers
-- `OccupancyGridReplayer`, `TimelineScrubber`, `MapContextArtists`, `CarTrajectoryArtists`
+- `stacked_bar_verts`, `TimelineScrubber`, `MapContextArtists`, `CarTrajectoryArtists`
 - Blitted `FuncAnimation` setup with `draw_event` cache-recovery and `SIGINT` handling
+
+Backend-agnostic logic (source adapters, color/identity resolution, geometry/segment
+helpers, `OccupancyGridReplayer`, overlay/car-frame extraction, telemetry preparation,
+HUD formatting, playback state, and CLI/session setup) lives in `viz_common.py` and is
+re-exported here for backwards compatibility.
 """
 
-from dataclasses import dataclass
-import colorsys
 import itertools
-import math
 import signal
 import time
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import PolyCollection
-from matplotlib.colors import same_color, to_hex, to_rgb
+from matplotlib.colors import same_color
 from matplotlib.patches import Circle, Polygon
 from matplotlib.widgets import TextBox
 
-from config import DEFAULT_CAR_COLORS, SimConfig
-from save_load import LiveSimBuffer
+from config import SimConfig
 from sim import get_car_circles
-from world import OccupancyGrid, eval_uniform_cubic_bspline_2d
-
-FAILSAFE_LABELS = {0: "NOMINAL", 1: "SHIFTED", 2: "FAILSAFE_BRAKE"}
-KAMM_TRAIL_STEPS = 25
-
-SFC_FACE_COLOR = (0.09, 0.75, 0.81, 0.06)
-SFC_EDGE_COLOR = (0.05, 0.55, 0.65, 0.35)
-SFC_TAIL_FACE_COLOR = (0.61, 0.35, 0.71, 0.04)
-SFC_TAIL_EDGE_COLOR = (0.61, 0.35, 0.71, 0.24)
+from world import OccupancyGrid
+from viz_common import (  # noqa: F401 - re-exported for backwards compatibility
+    FAILSAFE_LABELS,
+    KAMM_TRAIL_STEPS,
+    SFC_EDGE_COLOR,
+    SFC_FACE_COLOR,
+    SFC_TAIL_EDGE_COLOR,
+    SFC_TAIL_FACE_COLOR,
+    OccupancyGridReplayer,
+    SourceMeta,
+    build_masked_segments,
+    car_hue_shades,
+    car_polygon_points,
+    checkpoint_to_source_dict,
+    compute_optimal_grid,
+    compute_vis_grad_segments,
+    dedup_sfc_polygons,
+    extract_car_frame,
+    extract_map_overlays,
+    extract_source_meta,
+    read_source_arrays,
+    resolve_car_identities,
+    split_accel_by_limit,
+    split_horizon_by_limit,
+)
 
 
 class _SafeTextBox(TextBox):
@@ -105,347 +120,6 @@ class _SafeTextBox(TextBox):
         super()._keypress(event)
 
 
-@dataclass
-class SourceMeta:
-    is_live: bool
-    cfg: SimConfig
-    track: dict
-    periodic: bool
-    track_length: float
-    n_total: int
-    time: np.ndarray
-    init_pose: np.ndarray
-
-
-def extract_source_meta(source: dict | LiveSimBuffer) -> SourceMeta:
-    """Extracts immutable run metadata uniformly from either a live buffer or static dict."""
-    is_live = isinstance(source, LiveSimBuffer)
-    if is_live:
-        return SourceMeta(
-            is_live=True,
-            cfg=source.cfg,
-            track=source.track,
-            periodic=source.periodic,
-            track_length=source.track_length,
-            n_total=source.n_steps,
-            time=source.time,
-            init_pose=source.states[0, :3],
-        )
-    return SourceMeta(
-        is_live=False,
-        cfg=source["cfg"],
-        track=source["track"],
-        periodic=source["periodic"],
-        track_length=source["track_length"],
-        n_total=len(source["time"]),
-        time=source["time"],
-        init_pose=source["states"][0, :3],
-    )
-
-
-def checkpoint_to_source_dict(ckpt: dict) -> dict:
-    """Converts a `load_checkpoint()` dict into a standard playback results dict."""
-    cfg: SimConfig = ckpt["cfg"]
-    n = int(ckpt["n_completed"])
-    logs = ckpt["logs"]
-    out = {
-        "cfg": cfg,
-        "time": np.arange(n) * cfg.dt,
-        "track": ckpt["track"],
-        "track_length": float(ckpt["track_length"]),
-        "periodic": bool(ckpt["periodic"]),
-    }
-    for name, arr in logs.items():
-        out[name] = arr[: n + 1] if name == "states" else arr[:n]
-    return out
-
-
-def read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: int) -> dict:
-    """Reads live or static simulation arrays cleanly behind a single interface."""
-    if isinstance(source, LiveSimBuffer):
-        n_ready, done, err = source.status()
-        solve_ms = source.solve_times_ms
-        return {
-            "n_ready": n_ready,
-            "done": done,
-            "err": err,
-            "states": source.states,
-            "controls": source.controls,
-            "v_theta": source.v_theta,
-            "progress": source.progress,
-            "ref_proj": source.ref_proj,
-            "preds": source.predictions,
-            "a_lat": source.a_lat,
-            "solve_ms": solve_ms,
-            "lidar_ms": getattr(source, "lidar_times_ms", np.zeros_like(solve_ms)),
-            "grid_ms": getattr(source, "grid_times_ms", np.zeros_like(solve_ms)),
-            "planner_ms": getattr(source, "planner_times_ms", np.zeros_like(solve_ms)),
-            "other_ms": getattr(source, "other_times_ms", np.zeros_like(solve_ms)),
-            "d_visible": source.d_visible,
-            "min_clearance": source.min_clearance,
-            "failsafe_mode": source.failsafe_mode,
-            "lidar_origins": source.lidar_origins,
-            "lidar_angles": source.lidar_angles,
-            "lidar_ranges": source.lidar_ranges,
-            "lidar_hits": source.lidar_hits,
-            "mapped_free_area": source.mapped_free_area,
-            "vcap_0": getattr(source, "vcap_0", np.full_like(solve_ms, cfg.max_speed)),
-            "g_vis": getattr(source, "g_vis", np.zeros((len(solve_ms), 2))),
-            "bspline_ctrl": getattr(source, "bspline_ctrl", None),
-            "sfc_corners": getattr(source, "sfc_corners", None),
-            "sfc_tail_corners": getattr(source, "sfc_tail_corners", None),
-            "contingency_preds": getattr(source, "contingency_preds", None),
-        }
-    solve_ms = source["solve_times_ms"]
-    return {
-        "n_ready": n_total,
-        "done": True,
-        "err": None,
-        "states": source["states"],
-        "controls": source["controls"],
-        "v_theta": source["v_theta"],
-        "progress": source["progress"],
-        "ref_proj": source["ref_proj"],
-        "preds": source["predictions"],
-        "a_lat": source["a_lat"],
-        "solve_ms": solve_ms,
-        "lidar_ms": source.get("lidar_times_ms", np.zeros_like(solve_ms)),
-        "grid_ms": source.get("grid_times_ms", np.zeros_like(solve_ms)),
-        "planner_ms": source.get("planner_times_ms", np.zeros_like(solve_ms)),
-        "other_ms": source.get("other_times_ms", np.zeros_like(solve_ms)),
-        "d_visible": source["d_visible"],
-        "min_clearance": source["min_clearance"],
-        "failsafe_mode": source["failsafe_mode"],
-        "lidar_origins": source["lidar_origins"],
-        "lidar_angles": source["lidar_angles"],
-        "lidar_ranges": source["lidar_ranges"],
-        "lidar_hits": source["lidar_hits"],
-        "mapped_free_area": source["mapped_free_area"],
-        "vcap_0": source.get("vcap_0", np.full_like(solve_ms, cfg.max_speed)),
-        "g_vis": source.get("g_vis", np.zeros((len(solve_ms), 2))),
-        "bspline_ctrl": source.get("bspline_ctrl", None),
-        "sfc_corners": source.get("sfc_corners", None),
-        "sfc_tail_corners": source.get("sfc_tail_corners", None),
-        "contingency_preds": source.get("contingency_preds", None),
-    }
-
-
-def car_hue_shades(hex_color: str) -> dict[str, str]:
-    """Derives car-matched colors: trail, body, and horizon share the exact car color; tail and tint differ."""
-    r, g, b = to_rgb(hex_color)
-    h, s, v = colorsys.rgb_to_hsv(r, g, b)
-    body = to_hex((r, g, b))
-    tail = to_hex(colorsys.hsv_to_rgb(h, max(s * 0.45, 0.28), min(max(v * 1.15, 0.82), 0.98)))
-    tint = to_hex(colorsys.hsv_to_rgb(h, min(s * 0.28, 0.26), 0.97))
-    return {
-        "trail": body,
-        "body": body,
-        "horizon": body,
-        "tail": tail,
-        "tint": tint,
-    }
-
-
-def resolve_car_identities(
-    cfgs: list[SimConfig],
-) -> tuple[list[str], list[dict[str, str]], list[str]]:
-    """Assigns unique colors, derived hue shades, and display labels across compared cars."""
-    car_colors: list[str] = []
-    used_colors: set[str] = set()
-    for c_idx, c_cfg in enumerate(cfgs):
-        col = c_cfg.car_color
-        if col.lower() in used_colors:
-            for cand in DEFAULT_CAR_COLORS:
-                if cand.lower() not in used_colors:
-                    col = cand
-                    break
-            else:
-                col = DEFAULT_CAR_COLORS[c_idx % len(DEFAULT_CAR_COLORS)]
-        used_colors.add(col.lower())
-        car_colors.append(col)
-    shades_list = [car_hue_shades(col) for col in car_colors]
-
-    car_names: list[str] = []
-    seen_names: set[str] = set()
-    for c_idx, c_cfg in enumerate(cfgs):
-        base_name = c_cfg.car_name or f"Car {c_idx + 1}"
-        name = base_name
-        if name in seen_names:
-            name = f"{base_name} #{c_idx + 1}"
-        seen_names.add(name)
-        car_names.append(name)
-    return car_colors, shades_list, car_names
-
-
-def compute_optimal_grid(
-    n_items: int,
-    avail_w: float,
-    avail_h: float,
-    track_w: float,
-    track_h: float,
-) -> tuple[int, int]:
-    """Selects (nrows, ncols) maximizing equal-aspect viewing scale for English-reading-order tiles."""
-    if n_items <= 1:
-        return 1, 1
-    tw = max(track_w, 1e-6)
-    th = max(track_h, 1e-6)
-    best_key = None
-    best_grid = (1, n_items)
-    for nrows in range(1, n_items + 1):
-        ncols = math.ceil(n_items / nrows)
-        cell_w = avail_w / ncols
-        eff_h = max(0.5, (avail_h - 0.25 * (nrows - 1)) / nrows)
-        scale = min(cell_w / tw, eff_h / th)
-        empty = nrows * ncols - n_items
-        key = (scale, -empty, ncols)
-        if best_key is None or key > best_key:
-            best_key = key
-            best_grid = (nrows, ncols)
-    return best_grid
-
-
-def dedup_sfc_polygons(
-    corners_frame: np.ndarray | None,
-    exclude_keys: set | None = None,
-    stride: int = 1,
-) -> tuple[list[np.ndarray], set]:
-    """
-    Strips NaN padding and deduplicates SFC polygons within a single frame so shared
-    spline-indexed polygons are drawn once without stacking alpha.
-    """
-    unique: list[np.ndarray] = []
-    keys: set = set()
-    if corners_frame is None or corners_frame.ndim != 3:
-        return unique, keys
-    excl = exclude_keys if exclude_keys is not None else set()
-    for poly in corners_frame[::stride]:
-        valid = np.all(np.isfinite(poly), axis=1)
-        pts = poly[valid]
-        if pts.shape[0] < 3 or np.allclose(pts, 0.0):
-            continue
-        key = tuple(np.round(pts, 3).ravel().tolist())
-        if key in keys or key in excl:
-            continue
-        keys.add(key)
-        unique.append(pts)
-    return unique, keys
-
-
-def car_polygon_points(x: float, y: float, psi: float, length: float = 3.2, width: float = 1.6) -> np.ndarray:
-    corners_local = np.array([
-        [-0.4, -width / 2],
-        [length - 0.4, -width / 2],
-        [length - 0.4, width / 2],
-        [-0.4, width / 2],
-    ])
-    c, s = np.cos(psi), np.sin(psi)
-    rot = np.array([[c, -s], [s, c]])
-    return corners_local @ rot.T + np.array([x, y])
-
-
-def build_masked_segments(
-    x: np.ndarray,
-    y: np.ndarray,
-    mask: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Builds NaN-separated line segments (x[i], y[i]) -> (x[i+1], y[i+1]) for True entries in `mask`."""
-    idx = np.nonzero(mask)[0]
-    if idx.size == 0:
-        return np.empty(0), np.empty(0)
-    n = idx.size
-    xs = np.full(3 * n, np.nan, dtype=np.float64)
-    ys = np.full(3 * n, np.nan, dtype=np.float64)
-    xs[0::3] = x[idx]
-    xs[1::3] = x[idx + 1]
-    ys[0::3] = y[idx]
-    ys[1::3] = y[idx + 1]
-    return xs, ys
-
-
-def split_horizon_by_limit(
-    X_pred: np.ndarray,
-    cfg: SimConfig,
-) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    """
-    Splits the N predicted MPC segments into:
-    - Red:    max friction + braking (a_long < 0)
-    - Yellow: max friction + engine-driven acceleration (a_long > 0)
-    - Orange: other
-    """
-    px = X_pred[0]
-    py = X_pred[1]
-    v = X_pred[3]
-    delta = X_pred[4]
-
-    a_long = (v[1:] - v[:-1]) / cfg.dt
-    a_lat = (v[:-1] ** 2) * np.tan(delta[:-1]) / cfg.wheelbase
-    a_tot = np.hypot(a_long, a_lat)
-    a_fric = cfg.mu * cfg.g
-
-    at_fric = a_tot >= 0.99 * a_fric
-    is_fric_brake = at_fric & (a_long < 0.0)
-    is_fric_accel = at_fric & (a_long > 0.0)
-    is_other = (~is_fric_brake) & (~is_fric_accel)
-
-    return (
-        build_masked_segments(px, py, is_fric_brake),
-        build_masked_segments(px, py, is_fric_accel),
-        build_masked_segments(px, py, is_other),
-    )
-
-
-def split_accel_by_limit(
-    ts: np.ndarray,
-    a_long: np.ndarray,
-    a_lat: np.ndarray,
-    cfg: SimConfig,
-) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    """Splits raw a_long(t) telemetry into the same Red / Yellow / Orange segments as the MPC horizon."""
-    if ts.size < 2:
-        empty = (np.empty(0), np.empty(0))
-        return empty, empty, empty
-
-    a_tot = np.hypot(a_long[:-1], a_lat[:-1])
-    a_fric = cfg.mu * cfg.g
-
-    at_fric = a_tot >= 0.99 * a_fric
-    is_fric_brake = at_fric & (a_long[:-1] < 0.0)
-    is_fric_accel = at_fric & (a_long[:-1] > 0.0)
-    is_other = (~is_fric_brake) & (~is_fric_accel)
-
-    return (
-        build_masked_segments(ts, a_long, is_fric_brake),
-        build_masked_segments(ts, a_long, is_fric_accel),
-        build_masked_segments(ts, a_long, is_other),
-    )
-
-
-def compute_vis_grad_segments(
-    data: dict,
-    frame_i: int,
-    start_i: int = 0,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Builds NaN-separated active-perception visibility-gradient sticks in [start_i, frame_i]."""
-    gvs_hist = data["g_vis"][start_i : frame_i + 1]
-    gv_norms = np.hypot(gvs_hist[:, 0], gvs_hist[:, 1])
-    gv_norm = float(gv_norms[-1])
-    valid_rel = np.nonzero(gv_norms > 1e-3)[0]
-    if valid_rel.size == 0:
-        return np.empty(0), np.empty(0), gv_norm
-    valid_abs = valid_rel + start_i
-    n_v = valid_rel.size
-    scales = np.minimum(6.0, 0.8 * gv_norms[valid_rel]) / gv_norms[valid_rel]
-    vx0 = data["states"][valid_abs, 0]
-    vy0 = data["states"][valid_abs, 1]
-    vxs = np.full(3 * n_v, np.nan, dtype=np.float64)
-    vys = np.full(3 * n_v, np.nan, dtype=np.float64)
-    vxs[0::3] = vx0
-    vxs[1::3] = vx0 + gvs_hist[valid_rel, 0] * scales
-    vys[0::3] = vy0
-    vys[1::3] = vy0 + gvs_hist[valid_rel, 1] * scales
-    return vxs, vys, gv_norm
-
-
 def stacked_bar_verts(ts: np.ndarray, y0: np.ndarray, y1: np.ndarray, width: float) -> np.ndarray | list:
     """Vectorized (N, 4, 2) rectangle vertices for a single stacked bar layer."""
     if ts.size == 0:
@@ -463,36 +137,10 @@ def stacked_bar_verts(ts: np.ndarray, y0: np.ndarray, y1: np.ndarray, width: flo
     return verts
 
 
-class OccupancyGridReplayer:
-    """Incrementally replays LiDAR scans into a local OccupancyGrid synced to playback frames."""
-
-    def __init__(self, cfg: SimConfig, track: dict, init_pose: np.ndarray):
-        self.init_pose = init_pose
-        self.grid = OccupancyGrid.from_track(cfg, track)
-        self.grid.mark_footprint_free(*init_pose)
-        self.frame = -1
-
-    def sync(self, target_frame: int, data: dict) -> bool:
-        if target_frame == self.frame:
-            return False
-        if target_frame < self.frame:
-            self.grid.reset()
-            self.grid.mark_footprint_free(*self.init_pose)
-            self.frame = -1
-        origins = data["lidar_origins"]
-        angles = data["lidar_angles"]
-        ranges = data["lidar_ranges"]
-        hits = data["lidar_hits"]
-        for idx in range(self.frame + 1, target_frame + 1):
-            self.grid.update_from_polar(origins[idx], angles[idx], ranges[idx], hits[idx])
-        self.frame = target_frame
-        return True
-
-
 class TimelineScrubber:
     """Click and click-and-drag timeline scrubbing across stacked telemetry axes."""
 
-    def __init__(self, fig, graph_axes, play: dict, resolve_frame_fn, throttle_s: float = 0.04):
+    def __init__(self, fig, graph_axes, play, resolve_frame_fn, throttle_s: float = 0.04):
         self.fig = fig
         self.graph_axes = graph_axes
         self.play = play
@@ -546,7 +194,7 @@ class TimelineScrubber:
 
 
 class MapContextArtists:
-    """Shared world/perception map artists (grid, walls, obstacles, SFCs, B-spline, g_vis, LiDAR, 3-circle)."""
+    """Matplotlib world/perception map artists backed by `viz_common.extract_map_overlays`."""
 
     def __init__(
         self,
@@ -701,54 +349,26 @@ class MapContextArtists:
         start_i: int = 0,
         update_circle_radius: bool = False,
     ) -> float:
-        sfc_stride = 1 if cfg.sfc_expansion_mode == "polygon_decomp" else 2
-        hz_keys: set = set()
-        sfc_corners = data["sfc_corners"]
-        if sfc_corners is not None and sfc_corners.shape[0] > frame:
-            hz_verts, hz_keys = dedup_sfc_polygons(sfc_corners[frame], stride=sfc_stride)
-            self.sfc_polys.set_verts(hz_verts)
-        else:
-            self.sfc_polys.set_verts([])
-
-        sfc_tail = data["sfc_tail_corners"]
-        if sfc_tail is not None and sfc_tail.shape[0] > frame:
-            tl_verts, _ = dedup_sfc_polygons(sfc_tail[frame], exclude_keys=hz_keys, stride=1)
-            self.sfc_tail_polys.set_verts(tl_verts)
-        else:
-            self.sfc_tail_polys.set_verts([])
-
-        bspline_ctrl = data["bspline_ctrl"]
-        if bspline_ctrl is not None and bspline_ctrl.shape[0] > frame:
-            ctrl_f = bspline_ctrl[frame].astype(np.float64)
-            if np.any(ctrl_f != 0.0):
-                pos_b, _, _ = eval_uniform_cubic_bspline_2d(ctrl_f, u_bspline)
-                self.bspline_line.set_data(pos_b[0], pos_b[1])
-            else:
-                self.bspline_line.set_data([], [])
-        else:
-            self.bspline_line.set_data([], [])
-
-        vxs, vys, gv_norm = compute_vis_grad_segments(data, frame, start_i=start_i)
-        self.vis_grad.set_data(vxs, vys)
-
-        hit_mask = data["lidar_hits"][frame]
-        if np.any(hit_mask):
-            ox, oy = data["lidar_origins"][frame]
-            ang_h = data["lidar_angles"][frame, hit_mask]
-            rng_h = data["lidar_ranges"][frame, hit_mask]
-            self.lidar_hits.set_data(ox + rng_h * np.cos(ang_h), oy + rng_h * np.sin(ang_h))
-        else:
-            self.lidar_hits.set_data([], [])
-
-        xf, yf, psif = data["states"][frame, :3]
-        xrf, yrf = data["ref_proj"][frame]
-        self.proj_link.set_data([xf, xrf], [yf, yrf])
-        for cp, (cx, cy) in zip(self.circle_patches, get_car_circles(xf, yf, psif, cfg)):
+        ov = extract_map_overlays(
+            data,
+            cfg,
+            frame,
+            u_bspline,
+            start_i=start_i,
+            show_circles=bool(self.circle_patches),
+        )
+        self.sfc_polys.set_verts(ov.sfc_polys)
+        self.sfc_tail_polys.set_verts(ov.sfc_tail_polys)
+        self.bspline_line.set_data(ov.bspline_x, ov.bspline_y)
+        self.vis_grad.set_data(ov.vis_grad_x, ov.vis_grad_y)
+        self.lidar_hits.set_data(ov.lidar_x, ov.lidar_y)
+        self.proj_link.set_data(ov.proj_x, ov.proj_y)
+        for cp, (cx, cy, rad) in zip(self.circle_patches, ov.circles):
             cp.set_visible(True)
             cp.center = (cx, cy)
             if update_circle_radius:
-                cp.set_radius(cfg.circle_radius)
-        return gv_norm
+                cp.set_radius(rad)
+        return ov.gv_norm
 
     def clear_overlays(self) -> None:
         self.sfc_polys.set_verts([])
@@ -762,7 +382,7 @@ class MapContextArtists:
 
     @property
     def artists(self) -> list:
-        out = [
+        return [
             self.occ_img,
             *self.static_walls,
             self.sfc_tail_polys,
@@ -775,11 +395,10 @@ class MapContextArtists:
             self.lidar_hits,
             *self.circle_patches,
         ]
-        return out
 
 
 class CarTrajectoryArtists:
-    """Per-car dynamic map artists: trail, failsafe trail, MPC horizon, contingency tail, car patch."""
+    """Matplotlib per-car map artists backed by `viz_common.extract_car_frame`."""
 
     def __init__(
         self,
@@ -865,45 +484,29 @@ class CarTrajectoryArtists:
         use_hue: bool = True,
         split_targets: tuple | None = None,
     ) -> None:
-        xi, yi, psii = data["states"][frame, :3]
-        self.car_patch.set_visible(True)
-        self.car_patch.set_xy(car_polygon_points(xi, yi, psii))
-        self.trail.set_data(
-            data["states"][start_i : frame + 1, 0],
-            data["states"][start_i : frame + 1, 1],
-        )
-        if frame > start_i:
-            ebx, eby = build_masked_segments(
-                data["states"][start_i : frame + 1, 0],
-                data["states"][start_i : frame + 1, 1],
-                data["failsafe_mode"][start_i:frame] == 2,
-            )
-            self.fs_trail.set_data(ebx, eby)
-        else:
-            self.fs_trail.set_data([], [])
-
-        Xp = data["preds"][frame]
-        self.hz_dots.set_data(Xp[0, :], Xp[1, :])
         splits = self._resolve_split_lines(split_targets)
-        if use_hue:
-            self.hz_hue.set_data(Xp[0, :], Xp[1, :])
-            if splits is not None:
-                splits[0].set_data([], [])
-                splits[1].set_data([], [])
-                splits[2].set_data([], [])
+        cf = extract_car_frame(
+            data,
+            cfg,
+            frame,
+            start_i=start_i,
+            use_hue=use_hue,
+            include_splits=(splits is not None),
+        )
+        self.car_patch.set_visible(True)
+        self.car_patch.set_xy(cf.car_poly)
+        self.trail.set_data(cf.trail_x, cf.trail_y)
+        self.fs_trail.set_data(cf.fs_x, cf.fs_y)
+        self.hz_dots.set_data(cf.hz_x, cf.hz_y)
+        if cf.use_hue:
+            self.hz_hue.set_data(cf.hz_x, cf.hz_y)
         else:
             self.hz_hue.set_data([], [])
-            if splits is not None:
-                (bx, by), (ax_s, ay_s), (ox_s, oy_s) = split_horizon_by_limit(Xp, cfg)
-                splits[0].set_data(bx, by)
-                splits[1].set_data(ax_s, ay_s)
-                splits[2].set_data(ox_s, oy_s)
-
-        cp_arr = data["contingency_preds"]
-        if cp_arr is not None and cp_arr.shape[0] > frame and np.all(np.isfinite(cp_arr[frame, :2, :])):
-            self.tail.set_data(cp_arr[frame, 0, :], cp_arr[frame, 1, :])
-        else:
-            self.tail.set_data([], [])
+        if splits is not None:
+            splits[0].set_data(*cf.hz_brake)
+            splits[1].set_data(*cf.hz_accel)
+            splits[2].set_data(*cf.hz_other)
+        self.tail.set_data(cf.tail_x, cf.tail_y)
 
     def clear(self, split_targets: tuple | None = None) -> None:
         self.car_patch.set_visible(False)
@@ -984,4 +587,3 @@ def show_with_sigint(fig, on_stop_fn, interrupted: dict) -> None:
     finally:
         if prev_sigint is not None:
             signal.signal(signal.SIGINT, prev_sigint)
-

@@ -45,11 +45,12 @@ Both tracks place **Branch 1 (the longer 3-hairpin switchback loop)** as the pri
   - `MapContextArtists` renders all compiled `wall_polylines` when `show_track_outline = True` (falling back to `left`/`right`) and dashed secondary `branch_center_lines` when `show_track_spline = True` (included in blitted artist lists).
   - Map axis limits (`xlim`/`ylim`) in both single-car and comparison dashboards now use `track_wall_points()` so secondary branches and islands are always framed cleanly.
   - Repositioned the map legend **vertically above the topmost rendered map cells** in both `animate_results()` (`loc="lower center"`, `bbox_to_anchor=(0.5, 1.02)`, `ncol=4`, `fontsize=6.8`) and `animate_comparison()` (`loc="lower center"`, `bbox_to_anchor=(0.5, 1.01)`, `ncol=min(n_cars + 1, 4)`, `fontsize=7.2`), keeping both legends **non-animated** (outside blitted `FuncAnimation` artist lists) so legends are never clipped outside the axes bbox, and syncing `ov_legend.set_visible(is_ov)` when toggling Overlay vs. Tiled view.
-- **Localhost Web Visualizer (`visualize_web.py`):**
-  - Added a second visualization frontend (`serve_results()` / `serve_comparison()`) that serves the identical Stage 8 dashboard to a local webpage (`http://127.0.0.1:8080` by default) using Python's built-in `ThreadingHTTPServer` and HTML5 Canvas 2D (zero third-party web framework dependencies).
+- **Shared Visualization Core (`viz_common.py`) & Localhost Web Visualizer (`visualize_web.py`):**
+  - Consolidated shared backend-agnostic visualization logic (`VizSession`, `PlaybackState`, CLI parser/session runner, HUD formatting, summary printers, telemetry/Kamm data preparation, overlay & car-frame extraction, and `OccupancyGridReplayer`) into `viz_common.py`, keeping `visualize.py` (+ `viz_components.py`) and `visualize_web.py` as thin display backends.
+  - Added a second visualization frontend (`serve_results()` / `serve_comparison()`) that serves the identical Stage 8 dashboard to a local webpage (`http://127.0.0.1:8080` by default) using Python's built-in `ThreadingHTTPServer` and HTML5 Canvas 2D (zero third-party web framework or Matplotlib dependencies), with occupancy-grid PNG preloading and last-ready per-slot image fallback to prevent white flashes between frames.
   - Mirrors `visualize.py` across single-car live/playback mode (2D map, pure-greyscale occupancy grid, walls/obstacles, SFC polygons, local B-spline, active-perception sticks, horizon, contingency tail, LiDAR hits, 3-circle footprint, 4 stacked telemetry panels, optional Kamm's Circle) and multi-car comparison mode (Overlay & optional Tiled views, focus buttons, trail-length filter, consolidated car legend strip, click/drag timeline scrubbing, and full keyboard shortcut parity).
   - Supports all `visualize.py` CLI flags plus `--host`, `--port`, `--no-open`, `--start-frame`, and `--paused`, and was visually verified against `visualize.py` via side-by-side screenshots on saved `forked_track` runs.
-- **CLI & Config Updates (`config.py`, `visualize.py`, `visualize_web.py`):** Updated `WorldConfig.track_type` documentation and `--track` / `--obstacles` CLI help strings for `"forked_track"` and `"simple_forked_track"` (`"deceptive_fork"` is rejected as unknown).
+- **CLI & Config Updates (`config.py`, `viz_common.py`, `visualize.py`, `visualize_web.py`):** Updated `WorldConfig.track_type` documentation and `--track` / `--obstacles` CLI help strings for `"forked_track"` and `"simple_forked_track"` (`"deceptive_fork"` is rejected as unknown).
 
 ---
 
@@ -60,7 +61,7 @@ The Stage 7 control, safety, perception, and benchmarking stack carries forward 
 - **Convex Polygon SFCs (`world.py`, `mpc.py`):** Spline-indexed tangent half-space clipping (`use_sfcs = True`, `sfc_expansion_mode = "polygon_decomp"`, `sfc_k_max = 8`, `sfc_station_ds = 5.0 m`), shared across racing horizon and contingency tail knots, with $C^2$-smooth speed-dependent wall cushion (`w_wall = 40.0`).
 - **Anti-ICS Contingency Braking Tail & Failsafe Ladder (`mpc.py`, `sim.py`):** Embedded coarse braking tail (`use_contingency_tail = True`, `contingency_knots = 10`, `contingency_dt = 0.6 s`, 2-substep RK4), horizon-scaled exact-penalty slacks across `total_horizon_knots`, terminal heading alignment (`e_psi_term_max`), deceleration-seeded `FAILSAFE_BRAKE` fallback, and delayed-shift physics-coupled active perception (`vis_shift_gamma = 0.5`, `vis_shift_k_safe = 2`, `vis_shift_max = 15.0 m`).
 - **2D LiDAR & Raw Occupancy Grid (`world.py`):** 270 rays / `270 deg` FOV, `50.0 m` range, angular ray jitter, and geometric wedge rasterization into a raw `0.25 m` clamped log-odds `OccupancyGrid`.
-- **Diagnostics & Multi-Car Benchmarking (`save_load.py`, `sim.py`, `viz_components.py`, `visualize.py`, `visualize_web.py`):** Split `WorldConfig`/`CarConfig`/`VisualConfig` (with `SimConfig` facade), immediate-flush `SimEventLogger`, pure-greyscale occupancy rendering, 4-panel telemetry with `TimelineScrubber`, and single-world Overlay multi-car comparison (`--compare-preset`, `--car`, `--compare`).
+- **Diagnostics & Multi-Car Benchmarking (`save_load.py`, `sim.py`, `viz_common.py`, `viz_components.py`, `visualize.py`, `visualize_web.py`):** Split `WorldConfig`/`CarConfig`/`VisualConfig` (with `SimConfig` facade), immediate-flush `SimEventLogger`, pure-greyscale occupancy rendering, 4-panel telemetry with `TimelineScrubber`, and single-world Overlay multi-car comparison (`--compare-preset`, `--car`, `--compare`).
 
 ---
 
@@ -73,12 +74,14 @@ world.py           -> Multi-branch track generators, contourpy SDF wall union, L
 save_load.py       -> Atomic .npz save/resume (pickle-free polyline packing), LiveSimBuffer, SimEventLogger
 mpc.py             -> Zero-rebuild CasADi/IPOPT KinematicMPCC + contingency braking tail + failsafe controller
 sim.py             -> Single-car and multi-car live/offline simulation loops & event logging
-viz_components.py  -> Reusable artists (multi-polyline walls & secondary branches), grid replayer, TimelineScrubber
-visualize.py       -> Matplotlib single-car and Overlay comparison dashboards, CLI entry point
-visualize_web.py   -> Localhost HTML5 Canvas single-car and Overlay comparison dashboards, CLI entry point
+viz_common.py      -> Shared backend-agnostic viz core: CLI/session setup, PlaybackState, HUD/summaries,
+                      telemetry/Kamm prep, overlay/car extraction, OccupancyGridReplayer
+viz_components.py  -> Matplotlib-specific artists (multi-polyline walls & secondary branches), TimelineScrubber
+visualize.py       -> Thin Matplotlib single-car and Overlay comparison backend, CLI entry point
+visualize_web.py   -> Thin localhost HTML5 Canvas single-car and Overlay comparison backend, CLI entry point
 ```
 
-Dependency flow: `config.py` $\rightarrow$ `world.py` / `save_load.py` / `mpc.py` $\rightarrow$ `sim.py` $\rightarrow$ `viz_components.py` / `visualize.py` / `visualize_web.py`.
+Dependency flow: `config.py` $\rightarrow$ `world.py` / `save_load.py` / `mpc.py` $\rightarrow$ `sim.py` $\rightarrow$ `viz_common.py` $\rightarrow$ `viz_components.py` / `visualize.py` / `visualize_web.py`.
 
 ---
 

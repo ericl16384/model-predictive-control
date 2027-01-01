@@ -1,19 +1,19 @@
 """
-Stage 8 Web Visualization: Localhost HTML5 Canvas counterpart to `visualize.py`.
+Stage 8 Web Visualization Backend: thin localhost HTML5 Canvas renderer on top
+of `viz_common.py`.
 
-Renders the identical Stage 8 dashboard to a local HTTP page (`http://127.0.0.1:8080`
-by default) with zero third-party web framework dependencies (uses Python's built-in
-`http.server.ThreadingHTTPServer` + pure HTML5 Canvas 2D):
-- Single-car live-streaming & playback mode (2D track + pure-greyscale occupancy grid +
-  polygon SFCs + local B-spline + active-perception visibility gradient + LiDAR hits +
-  3-circle footprint + color-coded MPCC horizon + contingency tail + 4-panel telemetry +
-  optional Kamm's Circle)
-- Multi-car side-by-side comparison mode (Overlay & optional Tiled views, focus buttons,
-  trail-length filter, consolidated car legend, synchronized timelines)
-- Full keyboard (`Space`, `Left`/`Right`, `c`, `1`-`9`, `Tab`, `m`) and click/drag
-  timeline scrubbing parity with `visualize.py`.
-
-Depends on `config.py`, `world.py`, `sim.py`, `save_load.py`, and `viz_components.py`.
+Serves the Stage 8 dashboard to a local HTTP page (`http://127.0.0.1:8080` by
+default) with zero third-party web framework dependencies (uses Python's
+built-in `http.server.ThreadingHTTPServer` + pure HTML5 Canvas 2D) and no
+Matplotlib dependency:
+- Single-car live-streaming & playback mode (2D track + pure-greyscale occupancy
+  grid + polygon SFCs + local B-spline + active-perception visibility gradient +
+  LiDAR hits + 3-circle footprint + color-coded MPCC horizon + contingency tail
+  + 4-panel telemetry + optional Kamm's Circle)
+- Multi-car side-by-side comparison mode (Overlay & optional Tiled views, focus
+  buttons, trail-length filter, consolidated car legend, synchronized timelines)
+- Full keyboard (`Space`, `Left`/`Right`, `c`, `1`-`9`, `Tab`, `m`) and
+  click/drag timeline scrubbing parity with `visualize.py`.
 """
 
 from __future__ import annotations
@@ -34,37 +34,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 from PIL import Image
 
-from config import (
-    CarConfig,
-    SimConfig,
-    VisualConfig,
-    WorldConfig,
-    make_comparison_cars,
-    parse_car_spec,
-)
-from save_load import LiveSimBuffer, load_checkpoint
-from sim import get_car_circles, start_live_simulation, start_multi_live_simulation
-from world import eval_uniform_cubic_bspline_2d, track_wall_points
-from viz_components import (
-    FAILSAFE_LABELS,
-    KAMM_TRAIL_STEPS,
+from config import VisualConfig
+from save_load import LiveSimBuffer
+from viz_common import (
+    CarFrameData,
+    MapOverlayData,
     SFC_EDGE_COLOR,
     SFC_FACE_COLOR,
     SFC_TAIL_EDGE_COLOR,
     SFC_TAIL_FACE_COLOR,
-    OccupancyGridReplayer,
-    build_masked_segments as _build_masked_segments,
-    car_hue_shades,
-    car_polygon_points,
-    checkpoint_to_source_dict as _checkpoint_to_source_dict,
+    VizSession,
+    build_base_arg_parser,
     compute_optimal_grid as _compute_optimal_grid,
-    compute_vis_grad_segments,
-    dedup_sfc_polygons as _dedup_sfc_polygons,
-    extract_source_meta,
-    read_source_arrays as _read_source_arrays,
-    resolve_car_identities,
-    split_accel_by_limit as _split_accel_by_limit,
-    split_horizon_by_limit as _split_horizon_by_limit,
+    extract_car_frame,
+    extract_map_overlays,
+    format_comparison_hud as _format_comparison_hud,
+    format_single_hud,
+    format_waiting_hud,
+    prepare_compare_telemetry,
+    prepare_kamm_frame,
+    prepare_single_telemetry,
+    print_comparison_summary as _print_comparison_summary,
+    run_visualizer_cli,
 )
 
 
@@ -105,58 +96,6 @@ def _rgb_to_png_b64(rgb: np.ndarray) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _format_comparison_hud(
-    datas: list[dict],
-    readys: list[int],
-    unready_flags: list[bool],
-    car_names: list[str],
-    track_lens: list[float],
-    periodics: list[bool],
-    t_now: float,
-    foc: int,
-    frame_view: int,
-    all_done: bool,
-    n_totals: list[int],
-    paused: bool,
-) -> str:
-    n_cars = len(datas)
-    gen_tag = "" if all_done else f" | LIVE {min(readys)}/{max(n_totals)}"
-    if paused:
-        gen_tag += " [PAUSED]"
-    if readys[foc] > 0:
-        df = datas[foc]
-        v_f = float(df["states"][frame_view, 3])
-        clr_f = float(df["min_clearance"][frame_view])
-        fs_f = FAILSAFE_LABELS[int(df["failsafe_mode"][frame_view])]
-        tot_f = float(
-            df["solve_ms"][frame_view] + df["lidar_ms"][frame_view]
-            + df["grid_ms"][frame_view] + df["planner_ms"][frame_view] + df["other_ms"][frame_view]
-        )
-        line1 = (
-            f"t={t_now:4.1f}s | FOCUS [{foc + 1}/{n_cars}]: {car_names[foc]} | "
-            f"v={v_f:4.1f} m/s | clr={clr_f:+5.2f} m | mode={fs_f} | "
-            f"tick={tot_f:4.1f}ms (mpc {df['solve_ms'][frame_view]:4.1f}){gen_tag}"
-        )
-    else:
-        line1 = f"t={t_now:4.1f}s | FOCUS [{foc + 1}/{n_cars}]: {car_names[foc]} (waiting...){gen_tag}"
-
-    strip_parts = []
-    for i in range(n_cars):
-        if not unready_flags[i]:
-            di = datas[i]
-            lap_i = di["progress"][frame_view] / track_lens[i] if periodics[i] else di["progress"][frame_view]
-            unit = "lap" if periodics[i] else "m"
-            strip_parts.append(
-                f"[{i + 1}] {car_names[i]}: v={di['states'][frame_view, 3]:4.1f} "
-                f"{unit}={lap_i:4.2f} clr={di['min_clearance'][frame_view]:+4.2f} "
-                f"mpc={di['solve_ms'][frame_view]:4.0f}ms"
-            )
-        else:
-            strip_parts.append(f"[{i + 1}] {car_names[i]}: pending ({readys[i]}/{frame_view + 1})")
-    car_rows = ["  |  ".join(strip_parts[j : j + 2]) for j in range(0, len(strip_parts), 2)]
-    return "\n".join([line1, *car_rows])
-
-
 def _serialize_track_geometry(track: dict, periodic: bool) -> dict:
     wall_polys = track.get("wall_polylines")
     if wall_polys:
@@ -194,181 +133,70 @@ def _serialize_track_geometry(track: dict, periodic: bool) -> dict:
     }
 
 
-def _extract_map_overlays(
-    data: dict,
-    cfg: SimConfig,
-    frame: int,
-    u_bspline: np.ndarray,
-    start_i: int = 0,
-    show_circles: bool = False,
-) -> tuple[dict, float]:
-    sfc_stride = 1 if cfg.sfc_expansion_mode == "polygon_decomp" else 2
-    hz_keys: set = set()
-    sfc_corners = data["sfc_corners"]
-    if sfc_corners is not None and sfc_corners.shape[0] > frame:
-        hz_verts, hz_keys = _dedup_sfc_polygons(sfc_corners[frame], stride=sfc_stride)
-    else:
-        hz_verts = []
-
-    sfc_tail = data["sfc_tail_corners"]
-    if sfc_tail is not None and sfc_tail.shape[0] > frame:
-        tl_verts, _ = _dedup_sfc_polygons(sfc_tail[frame], exclude_keys=hz_keys, stride=1)
-    else:
-        tl_verts = []
-
-    bspline_xy: list[list] = [[], []]
-    bspline_ctrl = data["bspline_ctrl"]
-    if bspline_ctrl is not None and bspline_ctrl.shape[0] > frame:
-        ctrl_f = bspline_ctrl[frame].astype(np.float64)
-        if np.any(ctrl_f != 0.0):
-            pos_b, _, _ = eval_uniform_cubic_bspline_2d(ctrl_f, u_bspline)
-            bspline_xy = _xy_to_lists(pos_b[0], pos_b[1], 3)
-
-    vxs, vys, gv_norm = compute_vis_grad_segments(data, frame, start_i=start_i)
-
-    hit_mask = data["lidar_hits"][frame]
-    if np.any(hit_mask):
-        ox, oy = data["lidar_origins"][frame]
-        ang_h = data["lidar_angles"][frame, hit_mask]
-        rng_h = data["lidar_ranges"][frame, hit_mask]
-        lidar_xy = _xy_to_lists(ox + rng_h * np.cos(ang_h), oy + rng_h * np.sin(ang_h), 3)
-    else:
-        lidar_xy = [[], []]
-
-    xf, yf, psif = data["states"][frame, :3]
-    xrf, yrf = data["ref_proj"][frame]
-    proj_link = [round(float(xf), 3), round(float(xrf), 3), round(float(yf), 3), round(float(yrf), 3)]
-
-    circles = []
-    if show_circles:
-        for cx, cy in get_car_circles(xf, yf, psif, cfg):
-            circles.append([round(float(cx), 3), round(float(cy), 3), round(float(cfg.circle_radius), 3)])
-
+def _serialize_overlays(ov: MapOverlayData) -> dict:
     return {
-        "sfc_polys": _poly_list_to_json(hz_verts, 3),
-        "sfc_tail_polys": _poly_list_to_json(tl_verts, 3),
-        "bspline": bspline_xy,
-        "vis_grad": _xy_to_lists(vxs, vys, 3),
-        "lidar_hits": lidar_xy,
-        "proj_link": proj_link,
-        "circles": circles,
-    }, gv_norm
+        "sfc_polys": _poly_list_to_json(ov.sfc_polys, 3),
+        "sfc_tail_polys": _poly_list_to_json(ov.sfc_tail_polys, 3),
+        "bspline": _xy_to_lists(ov.bspline_x, ov.bspline_y, 3),
+        "vis_grad": _xy_to_lists(ov.vis_grad_x, ov.vis_grad_y, 3),
+        "lidar_hits": _xy_to_lists(ov.lidar_x, ov.lidar_y, 3),
+        "proj_link": [
+            round(ov.proj_x[0], 3),
+            round(ov.proj_x[1], 3),
+            round(ov.proj_y[0], 3),
+            round(ov.proj_y[1], 3),
+        ],
+        "circles": [[round(cx, 3), round(cy, 3), round(rad, 3)] for cx, cy, rad in ov.circles],
+    }
 
 
-def _extract_car_frame(
-    data: dict,
-    cfg: SimConfig,
-    frame: int,
-    start_i: int = 0,
-    use_hue: bool = True,
-    include_splits: bool = True,
-) -> dict:
-    xi, yi, psii = data["states"][frame, :3]
-    car_poly = np.round(car_polygon_points(xi, yi, psii), 3).tolist()
-    trail = _xy_to_lists(
-        data["states"][start_i : frame + 1, 0],
-        data["states"][start_i : frame + 1, 1],
-        3,
-    )
-    if frame > start_i:
-        ebx, eby = _build_masked_segments(
-            data["states"][start_i : frame + 1, 0],
-            data["states"][start_i : frame + 1, 1],
-            data["failsafe_mode"][start_i:frame] == 2,
-        )
-        fs_trail = _xy_to_lists(ebx, eby, 3)
-    else:
-        fs_trail = [[], []]
-
-    Xp = data["preds"][frame]
-    hz_dots = _xy_to_lists(Xp[0, :], Xp[1, :], 3)
-    hz_hue = hz_dots if use_hue else [[], []]
-    hz_brake: list[list] = [[], []]
-    hz_accel: list[list] = [[], []]
-    hz_other: list[list] = [[], []]
-    if not use_hue and include_splits:
-        (bx, by), (ax_s, ay_s), (ox_s, oy_s) = _split_horizon_by_limit(Xp, cfg)
-        hz_brake = _xy_to_lists(bx, by, 3)
-        hz_accel = _xy_to_lists(ax_s, ay_s, 3)
-        hz_other = _xy_to_lists(ox_s, oy_s, 3)
-
-    cp_arr = data["contingency_preds"]
-    if cp_arr is not None and cp_arr.shape[0] > frame and np.all(np.isfinite(cp_arr[frame, :2, :])):
-        tail = _xy_to_lists(cp_arr[frame, 0, :], cp_arr[frame, 1, :], 3)
-    else:
-        tail = [[], []]
-
+def _serialize_car_frame(cf: CarFrameData) -> dict:
+    hz_dots = _xy_to_lists(cf.hz_x, cf.hz_y, 3)
     return {
         "visible": True,
-        "car_poly": car_poly,
-        "trail": trail,
-        "fs_trail": fs_trail,
+        "car_poly": np.round(cf.car_poly, 3).tolist(),
+        "trail": _xy_to_lists(cf.trail_x, cf.trail_y, 3),
+        "fs_trail": _xy_to_lists(cf.fs_x, cf.fs_y, 3),
         "hz_dots": hz_dots,
-        "hz_hue": hz_hue,
-        "hz_brake": hz_brake,
-        "hz_accel": hz_accel,
-        "hz_other": hz_other,
-        "tail": tail,
+        "hz_hue": hz_dots if cf.use_hue else [[], []],
+        "hz_brake": _xy_to_lists(*cf.hz_brake, 3),
+        "hz_accel": _xy_to_lists(*cf.hz_accel, 3),
+        "hz_other": _xy_to_lists(*cf.hz_other, 3),
+        "tail": _xy_to_lists(cf.tail_x, cf.tail_y, 3),
     }
 
 
 class _WebVizSession:
-    """Thread-safe backend adapter serving both single-car and multi-car Stage 8 dashboards."""
+    """Thread-safe JSON/PNG adapter wrapping `VizSession` for the localhost web dashboard."""
 
     def __init__(
         self,
         sources: list[dict | LiveSimBuffer],
         *,
         mode: str,
-        visual: VisualConfig,
+        visual: VisualConfig | None = None,
         view_mode: str = "overlay",
-        match_car_color: bool = False,
-        show_kamm_circle: bool = False,
-        enable_tiled_view: bool = False,
+        match_car_color: bool | None = None,
+        show_kamm_circle: bool | None = None,
+        enable_tiled_view: bool | None = None,
         start_frame: int = 0,
         start_paused: bool = False,
     ):
-        self.mode = mode  # "single" or "compare"
-        self.sources = sources
-        self.n_cars = len(sources)
-        self.metas = [extract_source_meta(s) for s in sources]
-        self.cfgs = [m.cfg for m in self.metas]
-        self.tracks = [m.track for m in self.metas]
-        self.periodics = [m.periodic for m in self.metas]
-        self.track_lens = [m.track_length for m in self.metas]
-        self.n_totals = [m.n_total for m in self.metas]
-        self.t_alls = [m.time for m in self.metas]
-        self.init_poses = [m.init_pose for m in self.metas]
-        self.is_live_list = [m.is_live for m in self.metas]
-
-        self.visual = visual
-        self.show_kamm = bool(show_kamm_circle) if mode == "single" else False
-        self.tiled_enabled = bool(enable_tiled_view) if mode == "compare" else False
-        self.view_mode = view_mode if (self.tiled_enabled and view_mode in ("overlay", "tiled")) else "overlay"
-        self.match_car_color = bool(match_car_color)
+        self.session = VizSession(
+            sources,
+            mode=mode,
+            visual=visual,
+            view_mode=view_mode,
+            match_car_color=match_car_color,
+            show_kamm_circle=show_kamm_circle,
+            enable_tiled_view=enable_tiled_view,
+        )
         self.start_frame = max(0, int(start_frame))
         self.start_paused = bool(start_paused)
-
-        if mode == "single":
-            self.car_colors = [self.cfgs[0].car_color]
-            self.shades_list = [car_hue_shades(self.cfgs[0].car_color)]
-            self.car_names = [self.cfgs[0].car_name]
-        else:
-            self.car_colors, self.shades_list, self.car_names = resolve_car_identities(self.cfgs)
-
-        all_walls = np.vstack([track_wall_points(tr) for tr in self.tracks])
-        margin = 3.5
-        self.xlim = [float(all_walls[:, 0].min() - margin), float(all_walls[:, 0].max() + margin)]
-        self.ylim = [float(all_walls[:, 1].min() - margin), float(all_walls[:, 1].max() + margin)]
-
-        self.replayers = [
-            OccupancyGridReplayer(self.cfgs[i], self.tracks[i], self.init_poses[i])
-            for i in range(self.n_cars)
-        ]
-        self.u_bspline_lists = [
-            np.linspace(0.0, float(self.cfgs[i].bspline_n_ctrl - 3), 120)
-            for i in range(self.n_cars)
-        ]
+        self._play = self.session.make_playback_state(
+            start_frame=self.start_frame,
+            start_paused=self.start_paused,
+        )
         self._lock = threading.Lock()
         self._png_cache: OrderedDict[tuple[int, int], str] = OrderedDict()
         self._png_cache_max = 400
@@ -379,36 +207,25 @@ class _WebVizSession:
         if cached is not None:
             self._png_cache.move_to_end(key)
             return cached
-        self.replayers[car_idx].sync(frame, data)
-        b64 = _rgb_to_png_b64(self.replayers[car_idx].grid.to_rgb())
+        replayer = self.session.replayers[car_idx]
+        replayer.sync(frame, data)
+        b64 = _rgb_to_png_b64(replayer.grid.to_rgb())
         self._png_cache[key] = b64
         if len(self._png_cache) > self._png_cache_max:
             self._png_cache.popitem(last=False)
         return b64
 
     def get_init_payload(self) -> dict:
-        if self.mode == "single":
-            cfg0 = self.cfgs[0]
-            title = f"Stage 8: Zero-Rebuild MPCC + SFCs + Active Perception ({cfg0.track_type})"
-        else:
-            title = f"Stage 8 Multi-Car Comparison: {' vs '.join(self.car_names)} ({self.cfgs[0].track_type})"
-
-        max_t_end = max(max(self.cfgs[i].dt, self.n_totals[i] * self.cfgs[i].dt) for i in range(self.n_cars))
-        max_speed_all = max(c.max_speed for c in self.cfgs)
-        max_accel_all = max(c.max_accel for c in self.cfgs)
-        min_brake_all = min(c.max_brake for c in self.cfgs)
-        max_steer_deg_all = max(float(np.rad2deg(c.max_steer)) for c in self.cfgs)
-        track_w = self.xlim[1] - self.xlim[0]
-        track_h = self.ylim[1] - self.ylim[0]
-        tile_rows, tile_cols = _compute_optimal_grid(self.n_cars, 9.0, 6.5, track_w, track_h)
+        s = self.session
+        tile_rows, tile_cols = _compute_optimal_grid(s.n_cars, 9.0, 6.5, s.track_w, s.track_h)
 
         cars_meta = []
-        for i in range(self.n_cars):
-            c = self.cfgs[i]
+        for i in range(s.n_cars):
+            c = s.cfgs[i]
             cars_meta.append({
-                "name": self.car_names[i],
-                "color": self.car_colors[i],
-                "shades": self.shades_list[i],
+                "name": s.car_names[i],
+                "color": s.car_colors[i],
+                "shades": s.shades_list[i],
                 "dt": float(c.dt),
                 "dt_ms": float(c.dt * 1000.0),
                 "max_speed": float(c.max_speed),
@@ -416,26 +233,26 @@ class _WebVizSession:
                 "max_brake": float(c.max_brake),
                 "max_steer_deg": float(np.rad2deg(c.max_steer)),
                 "a_fric": float(c.mu * c.g),
-                "periodic": bool(self.periodics[i]),
-                "track_length": float(self.track_lens[i]),
-                "n_total": int(self.n_totals[i]),
-                "grid_extent": [float(v) for v in self.replayers[i].grid.extent],
-                "track": _serialize_track_geometry(self.tracks[i], self.periodics[i]),
+                "periodic": bool(s.periodics[i]),
+                "track_length": float(s.track_lens[i]),
+                "n_total": int(s.n_totals[i]),
+                "grid_extent": [float(v) for v in s.replayers[i].grid.extent],
+                "track": _serialize_track_geometry(s.tracks[i], s.periodics[i]),
             })
 
         return {
-            "mode": self.mode,
-            "title": title,
-            "n_cars": self.n_cars,
-            "dt_ms": int(round(self.cfgs[0].dt * 1000.0)),
-            "dt": float(self.cfgs[0].dt),
-            "max_t_end": float(max_t_end),
-            "max_speed_all": float(max_speed_all),
-            "max_accel_all": float(max_accel_all),
-            "min_brake_all": float(min_brake_all),
-            "max_steer_deg_all": float(max_steer_deg_all),
-            "xlim": self.xlim,
-            "ylim": self.ylim,
+            "mode": s.mode,
+            "title": s.title,
+            "n_cars": s.n_cars,
+            "dt_ms": s.interval_ms,
+            "dt": float(s.cfgs[0].dt),
+            "max_t_end": float(s.max_t_end),
+            "max_speed_all": float(s.max_speed_all),
+            "max_accel_all": float(s.max_accel_all),
+            "min_brake_all": float(s.min_brake_all),
+            "max_steer_deg_all": float(s.max_steer_deg_all),
+            "xlim": list(s.xlim),
+            "ylim": list(s.ylim),
             "tile_grid": [tile_rows, tile_cols],
             "sfc_styles": {
                 "face": _rgba_css(SFC_FACE_COLOR),
@@ -444,14 +261,14 @@ class _WebVizSession:
                 "tail_edge": _rgba_css(SFC_TAIL_EDGE_COLOR),
             },
             "visual": {
-                "show_track_outline": bool(self.visual.show_track_outline),
-                "show_track_spline": bool(self.visual.show_track_spline),
-                "show_footprint_circles": bool(self.visual.show_footprint_circles),
-                "match_car_color": self.match_car_color,
-                "show_kamm_circle": self.show_kamm,
-                "graph_line_width": max(0.1, float(self.visual.graph_line_width)),
-                "enable_tiled_view": self.tiled_enabled,
-                "view_mode": self.view_mode,
+                "show_track_outline": bool(s.visual.show_track_outline),
+                "show_track_spline": bool(s.visual.show_track_spline),
+                "show_footprint_circles": bool(s.visual.show_footprint_circles),
+                "match_car_color": s.initial_hue_mode,
+                "show_kamm_circle": s.show_kamm,
+                "graph_line_width": s.lw_scale,
+                "enable_tiled_view": s.tiled_enabled,
+                "view_mode": s.initial_view_mode,
                 "start_frame": self.start_frame,
                 "start_paused": self.start_paused,
             },
@@ -459,98 +276,67 @@ class _WebVizSession:
         }
 
     def get_telemetry_payload(self, focus: int = 0) -> dict:
-        foc = max(0, min(self.n_cars - 1, int(focus)))
+        s = self.session
+        foc = max(0, min(s.n_cars - 1, int(focus)))
         with self._lock:
-            datas = [_read_source_arrays(self.sources[i], self.cfgs[i], self.n_totals[i]) for i in range(self.n_cars)]
+            datas = s.read_all()
             readys = [int(d["n_ready"]) for d in datas]
             dones = [bool(d["done"]) for d in datas]
             errs = [d["err"] for d in datas]
 
-            if self.mode == "single":
-                d = datas[0]
-                nr = readys[0]
-                cfg = self.cfgs[0]
-                if nr == 0:
+            if s.mode == "single":
+                tel = prepare_single_telemetry(
+                    datas[0], s.t_alls[0], s.cfgs[0], readys[0], include_kamm=s.show_kamm
+                )
+                if tel is None:
                     return {"readys": readys, "dones": dones, "errs": errs, "empty": True}
-                ts = self.t_alls[0][:nr]
-                vs = d["states"][:nr, 3]
-                a_long = d["controls"][:nr, 0]
-                a_lat = d["a_lat"][:nr]
-                (ab_x, ab_y), (aa_x, aa_y), (ao_x, ao_y) = _split_accel_by_limit(ts, a_long, a_lat, cfg)
-                power = np.minimum(cfg.max_accel, cfg.power_to_mass / (vs + 0.1))
-                steer_deg = np.rad2deg(d["states"][:nr, 4])
-                s_ms = d["solve_ms"][:nr]
-                l_ms = d["lidar_ms"][:nr]
-                g_ms = d["grid_ms"][:nr]
-                p_ms = d["planner_ms"][:nr]
-                o_ms = d["other_ms"][:nr]
-                peak_ms = float(np.max(s_ms + l_ms + g_ms + p_ms + o_ms)) if nr > 0 else 0.0
                 return {
                     "readys": readys,
                     "dones": dones,
                     "errs": errs,
                     "empty": False,
-                    "ts": _arr_to_list(ts, 3),
-                    "v": _arr_to_list(vs, 3),
-                    "v_theta": _arr_to_list(d["v_theta"][:nr], 3),
-                    "vcap_0": _arr_to_list(d["vcap_0"][:nr], 3),
-                    "a_brake": _xy_to_lists(ab_x, ab_y, 3),
-                    "a_accel": _xy_to_lists(aa_x, aa_y, 3),
-                    "a_other": _xy_to_lists(ao_x, ao_y, 3),
-                    "power": _arr_to_list(power, 3),
-                    "steer_deg": _arr_to_list(steer_deg, 3),
-                    "solve_ms": _arr_to_list(s_ms, 2),
-                    "lidar_ms": _arr_to_list(l_ms, 2),
-                    "grid_ms": _arr_to_list(g_ms, 2),
-                    "planner_ms": _arr_to_list(p_ms, 2),
-                    "other_ms": _arr_to_list(o_ms, 2),
-                    "peak_ms": round(peak_ms, 2),
-                    "a_lat": _arr_to_list(a_lat, 3) if self.show_kamm else [],
-                    "a_long": _arr_to_list(a_long, 3) if self.show_kamm else [],
+                    "ts": _arr_to_list(tel.ts, 3),
+                    "v": _arr_to_list(tel.v, 3),
+                    "v_theta": _arr_to_list(tel.v_theta, 3),
+                    "vcap_0": _arr_to_list(tel.vcap_0, 3),
+                    "a_brake": _xy_to_lists(*tel.a_brake, 3),
+                    "a_accel": _xy_to_lists(*tel.a_accel, 3),
+                    "a_other": _xy_to_lists(*tel.a_other, 3),
+                    "power": _arr_to_list(tel.power, 3),
+                    "steer_deg": _arr_to_list(tel.steer_deg, 3),
+                    "solve_ms": _arr_to_list(tel.solve_ms, 2),
+                    "lidar_ms": _arr_to_list(tel.lidar_ms, 2),
+                    "grid_ms": _arr_to_list(tel.grid_ms, 2),
+                    "planner_ms": _arr_to_list(tel.planner_ms, 2),
+                    "other_ms": _arr_to_list(tel.other_ms, 2),
+                    "peak_ms": round(tel.peak_ms, 2),
+                    "a_lat": _arr_to_list(tel.a_lat, 3) if s.show_kamm else [],
+                    "a_long": _arr_to_list(tel.a_long, 3) if s.show_kamm else [],
                 }
 
-            series = []
-            peak_ms = 0.0
-            for i in range(self.n_cars):
-                nr = readys[i]
-                if nr == 0:
-                    series.append({"ts": [], "v": [], "a_long": [], "steer_deg": [], "solve_ms": []})
-                    continue
-                d = datas[i]
-                ts = self.t_alls[i][:nr]
-                s_ms = d["solve_ms"][:nr]
-                peak_ms = max(peak_ms, float(np.max(s_ms)))
-                series.append({
-                    "ts": _arr_to_list(ts, 3),
-                    "v": _arr_to_list(d["states"][:nr, 3], 3),
-                    "a_long": _arr_to_list(d["controls"][:nr, 0], 3),
-                    "steer_deg": _arr_to_list(np.rad2deg(d["states"][:nr, 4]), 3),
-                    "solve_ms": _arr_to_list(s_ms, 2),
-                })
-
-            nr_f = readys[foc]
-            if nr_f > 0:
-                df = datas[foc]
-                ts_f = self.t_alls[foc][:nr_f]
-                vs_f = df["states"][:nr_f, 3]
-                power_f = np.minimum(self.cfgs[foc].max_accel, self.cfgs[foc].power_to_mass / (vs_f + 0.1))
-                focus_extra = {
-                    "ts": _arr_to_list(ts_f, 3),
-                    "v_theta": _arr_to_list(df["v_theta"][:nr_f], 3),
-                    "power": _arr_to_list(power_f, 3),
-                }
-            else:
-                focus_extra = {"ts": [], "v_theta": [], "power": []}
-
+            tel = prepare_compare_telemetry(datas, s.t_alls, s.cfgs, readys, foc)
             return {
                 "readys": readys,
                 "dones": dones,
                 "errs": errs,
                 "empty": max(readys) == 0,
                 "focus": foc,
-                "series": series,
-                "focus_extra": focus_extra,
-                "peak_ms": round(peak_ms, 2),
+                "series": [
+                    {
+                        "ts": _arr_to_list(cs.ts, 3),
+                        "v": _arr_to_list(cs.v, 3),
+                        "a_long": _arr_to_list(cs.a_long, 3),
+                        "steer_deg": _arr_to_list(cs.steer_deg, 3),
+                        "solve_ms": _arr_to_list(cs.solve_ms, 2),
+                    }
+                    for cs in tel.series
+                ],
+                "focus_extra": {
+                    "ts": _arr_to_list(tel.focus_ts, 3),
+                    "v_theta": _arr_to_list(tel.focus_v_theta, 3),
+                    "power": _arr_to_list(tel.focus_power, 3),
+                },
+                "peak_ms": round(tel.peak_ms, 2),
             }
 
     def get_frame_payload(
@@ -562,61 +348,45 @@ class _WebVizSession:
         hue_mode: bool = False,
         paused: bool = False,
     ) -> dict:
-        foc = max(0, min(self.n_cars - 1, int(focus)))
+        s = self.session
+        foc = max(0, min(s.n_cars - 1, int(focus)))
+        show_circles = bool(s.visual.show_footprint_circles)
         with self._lock:
-            datas = [_read_source_arrays(self.sources[i], self.cfgs[i], self.n_totals[i]) for i in range(self.n_cars)]
+            datas = s.read_all()
             readys = [int(d["n_ready"]) for d in datas]
             dones = [bool(d["done"]) for d in datas]
             all_done = all(dones)
             errs = [d["err"] for d in datas]
 
-            if self.mode == "single":
+            if s.mode == "single":
                 d = datas[0]
                 nr = readys[0]
-                cfg = self.cfgs[0]
+                cfg = s.cfgs[0]
                 if nr == 0:
-                    hud = f"ERROR: {errs[0]}" if errs[0] else f"Generating step 0/{self.n_totals[0]}..."
-                    return {"empty": True, "readys": readys, "dones": dones, "hud": hud}
-                f = max(0, min(int(frame), nr - 1))
+                    return {
+                        "empty": True,
+                        "readys": readys,
+                        "dones": dones,
+                        "hud": format_waiting_hud(errs, s.n_totals),
+                    }
+                f = self._play.clamp_frame(nr, frame=frame)
                 occ_b64 = self._get_occ_png(0, f, d)
-                overlays, gv_norm = _extract_map_overlays(
-                    d, cfg, f, self.u_bspline_lists[0], start_i=0,
-                    show_circles=bool(self.visual.show_footprint_circles),
+                ov = extract_map_overlays(
+                    d, cfg, f, s.u_bspline_lists[0], start_i=0, show_circles=show_circles
                 )
-                car_frame = _extract_car_frame(d, cfg, f, start_i=0, use_hue=bool(hue_mode), include_splits=True)
-                t_now = float(self.t_alls[0][f])
-                a_long_f = float(d["controls"][f, 0])
-                a_lat_f = float(d["a_lat"][f])
-                a_tot = math.hypot(a_long_f, a_lat_f)
-                a_fric = cfg.mu * cfg.g
-                v = float(d["states"][f, 3])
-                fs_label = FAILSAFE_LABELS[int(d["failsafe_mode"][f])]
-                dist_str = (
-                    f"dist = {d['progress'][f]:5.1f} m (lap {d['progress'][f] / self.track_lens[0]:.2f})"
-                    if self.periodics[0]
-                    else f"dist = {d['progress'][f]:4.1f}/{self.track_lens[0]:.1f} m"
-                )
-                gen_tag = "" if dones[0] else f" | LIVE {nr}/{self.n_totals[0]}"
-                if paused:
-                    gen_tag += " [PAUSED]"
-                tot_ms_f = float(
-                    d["solve_ms"][f] + d["lidar_ms"][f] + d["grid_ms"][f]
-                    + d["planner_ms"][f] + d["other_ms"][f]
-                )
-                hud = (
-                    f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{d['vcap_0'][f]:4.1f} m/s | {dist_str} | "
-                    f"front = {d['d_visible'][f]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}\n"
-                    f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {d['min_clearance'][f]:+5.2f} m | "
-                    f"free = {d['mapped_free_area'][f]:5.0f} m² | mode = {fs_label} | "
-                    f"tick = {tot_ms_f:4.1f} ms (mpc {d['solve_ms'][f]:4.1f}, sfc {d['planner_ms'][f]:3.1f})"
+                cf = extract_car_frame(d, cfg, f, start_i=0, use_hue=bool(hue_mode), include_splits=True)
+                t_now = float(s.t_alls[0][f])
+                hud = format_single_hud(
+                    d, cfg, f, t_now, s.track_lens[0], s.periodics[0], ov.gv_norm,
+                    nr, s.n_totals[0], dones[0], paused,
                 )
                 kamm = None
-                if self.show_kamm:
-                    s_idx = max(0, f - KAMM_TRAIL_STEPS)
+                if s.show_kamm:
+                    kf = prepare_kamm_frame(d, f)
                     kamm = {
-                        "trail_x": _arr_to_list(d["a_lat"][s_idx : f + 1], 3),
-                        "trail_y": _arr_to_list(d["controls"][s_idx : f + 1, 0], 3),
-                        "dot": [round(a_lat_f, 3), round(a_long_f, 3)],
+                        "trail_x": _arr_to_list(kf.trail_a_lat, 3),
+                        "trail_y": _arr_to_list(kf.trail_a_long, 3),
+                        "dot": [round(kf.dot_a_lat, 3), round(kf.dot_a_long, 3)],
                     }
                 return {
                     "empty": False,
@@ -627,51 +397,55 @@ class _WebVizSession:
                     "all_done": all_done,
                     "hud": hud,
                     "occ_png": occ_b64,
-                    "overlays": overlays,
-                    "car": car_frame,
+                    "overlays": _serialize_overlays(ov),
+                    "car": _serialize_car_frame(cf),
                     "kamm": kamm,
                 }
 
             # Multi-car comparison mode
             if max(readys) == 0:
-                err_msgs = [e for e in errs if e is not None]
-                hud = f"ERROR: {err_msgs[0]}" if err_msgs else f"Generating step 0/{max(self.n_totals)}..."
-                return {"empty": True, "readys": readys, "dones": dones, "all_done": all_done, "hud": hud}
+                return {
+                    "empty": True,
+                    "readys": readys,
+                    "dones": dones,
+                    "all_done": all_done,
+                    "hud": format_waiting_hud(errs, s.n_totals),
+                }
 
             foc_ready = readys[foc]
-            f = max(0, min(int(frame), max(0, foc_ready - 1)))
-            t_start = 0 if trail_steps is None else max(0, f - max(0, int(trail_steps)))
-            unready_flags = [not (foc_ready > 0 and f < readys[i]) for i in range(self.n_cars)]
-            t_now = float(self.t_alls[foc][f]) if foc_ready > 0 else 0.0
+            f = self._play.clamp_frame(foc_ready, frame=frame)
+            t_start = self._play.trail_start_index(f, trail_steps=trail_steps)
+            unready_flags = self._play.compute_unready_flags(f, readys, focus=foc)
+            t_now = float(s.t_alls[foc][f]) if foc_ready > 0 else 0.0
             hud = _format_comparison_hud(
-                datas, readys, unready_flags, self.car_names, self.track_lens, self.periodics,
-                t_now, foc, f, all_done, self.n_totals, paused,
+                datas, readys, unready_flags, s.car_names, s.track_lens, s.periodics,
+                t_now, foc, f, all_done, s.n_totals, paused,
             )
 
-            eff_view = view_mode if (self.tiled_enabled and view_mode == "tiled") else "overlay"
+            eff_view = view_mode if (s.tiled_enabled and view_mode == "tiled") else "overlay"
             if eff_view == "overlay":
                 if foc_ready > 0:
                     occ_b64 = self._get_occ_png(foc, f, datas[foc])
-                    overlays, _ = _extract_map_overlays(
-                        datas[foc], self.cfgs[foc], f, self.u_bspline_lists[foc],
-                        start_i=t_start, show_circles=bool(self.visual.show_footprint_circles),
+                    ov = extract_map_overlays(
+                        datas[foc], s.cfgs[foc], f, s.u_bspline_lists[foc],
+                        start_i=t_start, show_circles=show_circles,
                     )
+                    overlays = _serialize_overlays(ov)
                 else:
                     occ_b64 = None
                     overlays = None
 
                 cars_out = []
-                for i in range(self.n_cars):
+                for i in range(s.n_cars):
                     if unready_flags[i]:
                         cars_out.append({"visible": False})
                         continue
                     use_hue_i = True if i != foc else bool(hue_mode)
-                    cars_out.append(
-                        _extract_car_frame(
-                            datas[i], self.cfgs[i], f, start_i=t_start,
-                            use_hue=use_hue_i, include_splits=(i == foc),
-                        )
+                    cf = extract_car_frame(
+                        datas[i], s.cfgs[i], f, start_i=t_start,
+                        use_hue=use_hue_i, include_splits=(i == foc),
                     )
+                    cars_out.append(_serialize_car_frame(cf))
                 return {
                     "empty": False,
                     "view_mode": "overlay",
@@ -690,24 +464,24 @@ class _WebVizSession:
 
             # Tiled view
             tiles = []
-            for i in range(self.n_cars):
+            for i in range(s.n_cars):
                 if unready_flags[i]:
                     tiles.append({"unready": True})
                     continue
                 occ_b64 = self._get_occ_png(i, f, datas[i])
-                overlays, _ = _extract_map_overlays(
-                    datas[i], self.cfgs[i], f, self.u_bspline_lists[i],
-                    start_i=t_start, show_circles=bool(self.visual.show_footprint_circles),
+                ov = extract_map_overlays(
+                    datas[i], s.cfgs[i], f, s.u_bspline_lists[i],
+                    start_i=t_start, show_circles=show_circles,
                 )
-                car_f = _extract_car_frame(
-                    datas[i], self.cfgs[i], f, start_i=t_start,
+                cf = extract_car_frame(
+                    datas[i], s.cfgs[i], f, start_i=t_start,
                     use_hue=bool(hue_mode), include_splits=True,
                 )
                 tiles.append({
                     "unready": False,
                     "occ_png": occ_b64,
-                    "overlays": overlays,
-                    "car": car_f,
+                    "overlays": _serialize_overlays(ov),
+                    "car": _serialize_car_frame(cf),
                 })
             return {
                 "empty": False,
@@ -936,6 +710,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   let telemetryData = null;
   let lastFrameData = null;
   let occImgCache = new Map();
+  let lastReadyOccBySlot = new Map();
 
   const play = {
     frame: 0,
@@ -947,6 +722,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
     lastReadys: [],
     lastFocusTelemetry: -1,
     fetching: false,
+    fetchSeq: 0,
   };
 
   let modeBtn = null;
@@ -1154,23 +930,82 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
     ctx.restore();
   }
 
-  function getCachedImage(b64, onLoad) {
+  function getOrLoadOccEntry(b64, onLoad) {
     if (!b64) return null;
     let entry = occImgCache.get(b64);
-    if (entry) return entry.ready ? entry.img : null;
-    if (occImgCache.size > 120) {
+    if (entry) {
+      occImgCache.delete(b64);
+      occImgCache.set(b64, entry);
+      if (onLoad && !entry.ready) {
+        entry.callbacks.add(onLoad);
+      }
+      if (!entry.ready && entry.img.complete && entry.img.naturalWidth > 0) {
+        entry.ready = true;
+      }
+      return entry;
+    }
+    if (occImgCache.size >= 120) {
       const firstKey = occImgCache.keys().next().value;
       occImgCache.delete(firstKey);
     }
     const img = new Image();
-    entry = { img, ready: false };
+    const callbacks = new Set();
+    if (onLoad) callbacks.add(onLoad);
+    entry = { img, ready: false, callbacks, promise: null };
+    entry.promise = new Promise((resolve) => {
+      img.onload = () => {
+        entry.ready = true;
+        resolve(true);
+        const cbs = Array.from(entry.callbacks);
+        entry.callbacks.clear();
+        for (const cb of cbs) cb();
+      };
+      img.onerror = () => {
+        occImgCache.delete(b64);
+        entry.callbacks.clear();
+        resolve(false);
+      };
+    });
     occImgCache.set(b64, entry);
-    img.onload = () => {
-      entry.ready = true;
-      onLoad();
-    };
     img.src = "data:image/png;base64," + b64;
-    return null;
+    if (img.complete && img.naturalWidth > 0) {
+      entry.ready = true;
+    }
+    return entry;
+  }
+
+  async function preloadFrameOccImages(data) {
+    if (!data || data.empty) return;
+    const b64s = [];
+    if (data.occ_png) b64s.push(data.occ_png);
+    if (Array.isArray(data.tiles)) {
+      for (const tile of data.tiles) {
+        if (tile && !tile.unready && tile.occ_png) b64s.push(tile.occ_png);
+      }
+    }
+    const pending = [];
+    for (const b64 of b64s) {
+      const entry = getOrLoadOccEntry(b64, null);
+      if (entry && !entry.ready && entry.promise) {
+        pending.push(entry.promise);
+      }
+    }
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+  }
+
+  function resolveOccImage(b64, onLoad, slotKey, gridExtent) {
+    if (!b64) return null;
+    const entry = getOrLoadOccEntry(b64, onLoad);
+    if (entry && entry.ready) {
+      const resolved = { img: entry.img, gridExtent };
+      if (slotKey && gridExtent) {
+        lastReadyOccBySlot.set(slotKey, resolved);
+      }
+      return resolved;
+    }
+    return (slotKey && lastReadyOccBySlot.get(slotKey)) || null;
   }
 
   function buildSingleLegendItems() {
@@ -1268,15 +1103,16 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
     ctx.rect(px0, py0, pw, ph);
     ctx.clip();
 
-    // 1. Occupancy grid (nearest-neighbor)
-    const occImg = getCachedImage(occB64, renderAll);
-    if (occImg && gridExtent) {
-      const gx0 = xFn(gridExtent[0]);
-      const gx1 = xFn(gridExtent[1]);
-      const gy0 = yFn(gridExtent[3]);
-      const gy1 = yFn(gridExtent[2]);
+    // 1. Occupancy grid (nearest-neighbor); keep drawing previous decoded image while new PNG decodes
+    const occDraw = resolveOccImage(occB64, renderAll, opts.occSlotKey, gridExtent);
+    if (occDraw && occDraw.img && occDraw.gridExtent) {
+      const ext = occDraw.gridExtent;
+      const gx0 = xFn(ext[0]);
+      const gx1 = xFn(ext[1]);
+      const gy0 = yFn(ext[3]);
+      const gy1 = yFn(ext[2]);
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(occImg, gx0, gy0, gx1 - gx0, gy1 - gy0);
+      ctx.drawImage(occDraw.img, gx0, gy0, gx1 - gx0, gy1 - gy0);
       ctx.imageSmoothingEnabled = true;
     }
 
@@ -1492,6 +1328,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         ctx, box, initData.cars[0].track, initData.cars[0].grid_extent,
         lastFrameData.occ_png, lastFrameData.overlays, [lastFrameData.car], [spec],
         {
+          occSlotKey: "single",
           anchorTop: initData.visual.show_kamm_circle,
           legendItems, legendNcol: 4, legendFontSize: 8.8,
           axisLabels: true, wallLw: 1.1, lidarR: 1.7,
@@ -1526,6 +1363,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
           tile.unready ? [] : [tile.car],
           [spec],
           {
+            occSlotKey: `tile-${i}`,
             title: `[${i + 1}] ${initData.cars[i].name}`,
             titleColor: initData.cars[i].color,
             smallTicks: true, axisLabels: false, wallLw: 0.9, lidarR: 1.3,
@@ -1552,6 +1390,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
       ctx, box, initData.cars[foc].track, initData.cars[foc].grid_extent,
       lastFrameData.occ_png, lastFrameData.overlays, lastFrameData.cars || [], specs,
       {
+        occSlotKey: "overlay",
         legendItems, legendNcol: Math.min(initData.n_cars + 1, 4), legendFontSize: 9.2,
         axisLabels: true, wallLw: 1.1, lidarR: 1.6,
       }
@@ -2062,18 +1901,22 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   async function fetchFrame(force) {
     if (play.fetching && !force) return;
+    const seq = ++play.fetchSeq;
     play.fetching = true;
     try {
       const trailParam = play.trailSteps === null ? "all" : String(play.trailSteps);
       const url = `/api/frame?frame=${play.frame}&focus=${play.focus}&trail=${trailParam}&view=${play.viewMode}&hue=${play.hueMode ? 1 : 0}&paused=${play.paused ? 1 : 0}`;
       const resp = await fetch(url);
       const data = await resp.json();
+      await preloadFrameOccImages(data);
+      if (seq !== play.fetchSeq) return;
       lastFrameData = data;
 
       const readys = data.readys || [];
       const readysChanged = readys.length !== play.lastReadys.length || readys.some((v, idx) => v !== play.lastReadys[idx]);
       if (readysChanged || play.lastFocusTelemetry !== play.focus) {
         await fetchTelemetry();
+        if (seq !== play.fetchSeq) return;
       }
       if (initData.mode === "compare") {
         styleCompareControls(data.unready_flags);
@@ -2090,7 +1933,9 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
     } finally {
-      play.fetching = false;
+      if (seq === play.fetchSeq) {
+        play.fetching = false;
+      }
     }
   }
 
@@ -2344,21 +2189,22 @@ def serve_results(
     start_frame: int = 0,
     start_paused: bool = False,
 ) -> None:
-    meta = extract_source_meta(source)
-    vis_cfg = visual if visual is not None else meta.cfg.visual_config()
-    show_kamm = vis_cfg.show_kamm_circle if show_kamm_circle is None else bool(show_kamm_circle)
-    hue_on = vis_cfg.match_path_color_to_car if match_car_color is None else bool(match_car_color)
-    session = _WebVizSession(
+    web_session = _WebVizSession(
         [source],
         mode="single",
-        visual=vis_cfg,
-        match_car_color=hue_on,
-        show_kamm_circle=show_kamm,
+        visual=visual,
+        match_car_color=match_car_color,
+        show_kamm_circle=show_kamm_circle,
         start_frame=start_frame,
         start_paused=start_paused,
     )
-    on_stop = source.request_stop if meta.is_live else None
-    _serve_session(session, host=host, port=port, open_browser=open_browser, on_stop_fn=on_stop)
+    _serve_session(
+        web_session,
+        host=host,
+        port=port,
+        open_browser=open_browser,
+        on_stop_fn=web_session.session.request_stop_all,
+    )
 
 
 def serve_comparison(
@@ -2374,71 +2220,27 @@ def serve_comparison(
     start_frame: int = 0,
     start_paused: bool = False,
 ) -> None:
-    if len(sources) < 2:
-        raise ValueError("serve_comparison requires at least 2 simulation sources.")
-    metas = [extract_source_meta(s) for s in sources]
-    vis_cfg = visual if visual is not None else metas[0].cfg.visual_config()
-    tiled_enabled = bool(vis_cfg.enable_tiled_view) if enable_tiled_view is None else bool(enable_tiled_view)
-    session = _WebVizSession(
+    web_session = _WebVizSession(
         sources,
         mode="compare",
-        visual=vis_cfg,
+        visual=visual,
         view_mode=view_mode,
         match_car_color=match_car_color,
-        enable_tiled_view=tiled_enabled,
+        enable_tiled_view=enable_tiled_view,
         start_frame=start_frame,
         start_paused=start_paused,
     )
-
-    def _stop_all():
-        for s, m in zip(sources, metas):
-            if m.is_live:
-                s.request_stop()
-
-    _serve_session(session, host=host, port=port, open_browser=open_browser, on_stop_fn=_stop_all)
-
-
-def _print_comparison_summary(results: list[dict]) -> None:
-    print("\n--- Side-by-Side Comparison Summary ---")
-    for res in results:
-        if len(res["time"]) == 0:
-            continue
-        cfg = res["cfg"]
-        laps = res["progress"][-1] / res["track_length"]
-        n_col = int(np.sum(res["collisions"]))
-        n_fs = int(np.sum(res["failsafe_mode"] > 0))
-        print(
-            f"  [{cfg.car_name}] dist={res['progress'][-1]:.1f}m ({laps:.2f} laps) | "
-            f"min_clr={np.min(res['min_clearance']):+.3f}m (col={n_col}, fs={n_fs}) | "
-            f"v_max={np.max(res['states'][:, 3]):.2f}m/s | "
-            f"mpc_mean={np.mean(res['solve_times_ms']):.1f}ms | "
-            f"sfc_mean={np.mean(res['planner_times_ms']):.1f}ms"
-        )
+    _serve_session(
+        web_session,
+        host=host,
+        port=port,
+        open_browser=open_browser,
+        on_stop_fn=web_session.session.request_stop_all,
+    )
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Stage 8 Localhost Web Zero-Rebuild MPCC Visualizer")
-    parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
-    parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
-    parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
-    parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
-    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, forked_track, simple_forked_track, blind_loop, dead_end, rectangle, figure8")
-    parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit / forked_track")
-    parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
-    parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
-    parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
-    parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
-    parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "sfc_poly", "sfc_algo", "smooth", "wall", "vis", "tail", "cubic_cushion"], default=None, help="Run a live multi-car A/B comparison preset")
-    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
-    parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
-    parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
-    parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")
-    parser.add_argument("--show-track-spline", action="store_true", help="Show ground-truth track centerline spline on the map")
-    parser.add_argument("--show-footprint-circles", action="store_true", help="Show 3-circle collision footprint overlay on the map")
-    parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")
-    parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel (single-car mode)")
-    parser.add_argument("--graph-line-width", type=float, default=None, help="Base telemetry graph line width in pt (default from VisualConfig)")
+    parser = build_base_arg_parser("Stage 8 Localhost Web Zero-Rebuild MPCC Visualizer")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Host interface to bind localhost server (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Port for localhost web visualizer (default: 8080)")
     parser.add_argument("--no-open", action="store_true", help="Do not automatically open the URL in a browser")
@@ -2450,147 +2252,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = _build_arg_parser()
     args = parser.parse_args()
-
-    visual = VisualConfig()
-    if args.enable_tiled_view:
-        visual.enable_tiled_view = True
-    if args.show_track_outline:
-        visual.show_track_outline = True
-    if args.show_track_spline:
-        visual.show_track_spline = True
-    if args.show_footprint_circles:
-        visual.show_footprint_circles = True
-    if args.match_car_color:
-        visual.match_path_color_to_car = True
-    if args.kamm:
-        visual.show_kamm_circle = True
-    if args.graph_line_width is not None:
-        visual.graph_line_width = args.graph_line_width
-
-    if args.compare:
-        if len(args.compare) < 2:
-            parser.error("--compare requires at least 2 .npz checkpoint paths.")
-        comp_sources = [_checkpoint_to_source_dict(load_checkpoint(p)) for p in args.compare]
-        serve_comparison(
-            comp_sources,
-            view_mode=args.view_mode,
-            match_car_color=True if args.view_mode == "overlay" else visual.match_path_color_to_car,
-            enable_tiled_view=visual.enable_tiled_view,
+    run_visualizer_cli(
+        parser,
+        args,
+        run_single_fn=lambda src, *, show_kamm_circle, match_car_color, visual, args: serve_results(
+            src,
+            show_kamm_circle=show_kamm_circle,
+            match_car_color=match_car_color,
             visual=visual,
             host=args.host,
             port=args.port,
             open_browser=not args.no_open,
             start_frame=args.start_frame,
             start_paused=args.paused,
-        )
-        _print_comparison_summary(comp_sources)
-        return
-
-    if args.compare_preset or args.car:
-        world = WorldConfig()
-        if args.track is not None:
-            world.track_type = args.track
-        if args.obstacles:
-            world.add_obstacles = True
-        if args.duration is not None:
-            world.sim_duration = args.duration
-
-        base_car = CarConfig()
-        if args.no_event_log:
-            base_car.enable_event_log = False
-
-        if args.compare_preset:
-            cars = make_comparison_cars(args.compare_preset, base_car=base_car)
-        else:
-            cars = [parse_car_spec(spec, idx, base_car=base_car) for idx, spec in enumerate(args.car)]
-        if len(cars) < 2:
-            parser.error("Live comparison requires at least 2 cars (use --compare-preset or 2+ --car flags).")
-
-        save_prefix = None if args.no_save else (args.save or "sim_compare")
-        bufs, workers = start_multi_live_simulation(
-            world,
-            cars,
+        ),
+        run_compare_fn=lambda srcs, *, view_mode, match_car_color, enable_tiled_view, visual, args: serve_comparison(
+            srcs,
+            view_mode=view_mode,
+            match_car_color=match_car_color,
+            enable_tiled_view=enable_tiled_view,
             visual=visual,
-            save_prefix=save_prefix,
-            save_every=args.save_every,
-            event_log_prefix=args.event_log,
-        )
-        try:
-            serve_comparison(
-                bufs,
-                view_mode=args.view_mode,
-                match_car_color=True if args.view_mode == "overlay" else visual.match_path_color_to_car,
-                enable_tiled_view=visual.enable_tiled_view,
-                visual=visual,
-                host=args.host,
-                port=args.port,
-                open_browser=not args.no_open,
-                start_frame=args.start_frame,
-                start_paused=args.paused,
-            )
-        except KeyboardInterrupt:
-            print("\nInterrupted by user; saving checkpoints...")
-        finally:
-            for b in bufs:
-                b.request_stop()
-            for w in workers:
-                w.join(timeout=5.0)
-        _print_comparison_summary([b.to_dict() for b in bufs])
-        return
-
-    cfg = SimConfig()
-    if args.track is not None:
-        cfg.track_type = args.track
-    if args.obstacles:
-        cfg.add_obstacles = True
-    if args.no_event_log:
-        cfg.enable_event_log = False
-    cfg = SimConfig.from_parts(cfg.world_config(), cfg.car_config(), visual)
-
-    save_path = None if args.no_save else (args.save or args.load or "sim_save.npz")
-    buf, worker = start_live_simulation(
-        cfg=cfg,
-        save_path=save_path,
-        resume_from=args.load,
-        target_duration=args.duration,
-        save_every=args.save_every,
-        generate=not args.no_resume,
-        event_log_path=args.event_log,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+            start_frame=args.start_frame,
+            start_paused=args.paused,
+        ),
     )
-
-    try:
-        serve_results(
-            buf,
-            show_kamm_circle=visual.show_kamm_circle,
-            match_car_color=True if args.match_car_color else None,
-            visual=visual,
-            host=args.host,
-            port=args.port,
-            open_browser=not args.no_open,
-            start_frame=args.start_frame,
-            start_paused=args.paused,
-        )
-    except KeyboardInterrupt:
-        print("\nInterrupted by user; saving checkpoint...")
-    finally:
-        if worker is not None:
-            buf.request_stop()
-            worker.join(timeout=5.0)
-
-    res = buf.to_dict()
-    if len(res["time"]) > 0:
-        a_tot = np.hypot(res["controls"][:, 0], res["a_lat"])
-        laps = res["progress"][-1] / res["track_length"]
-        n_col = int(np.sum(res["collisions"]))
-        print(
-            f"Stopped/Done ({res['cfg'].track_type}, {len(res['time'])}/{buf.n_steps} steps). "
-            f"Dist: {res['progress'][-1]:.1f} m ({laps:.2f} laps) | "
-            f"Mapped free: {res['mapped_free_area'][-1]:.1f} m^2 | "
-            f"Min 3-circle clr: {np.min(res['min_clearance']):+.3f} m (col={n_col}) | "
-            f"Peak |a|: {np.max(a_tot):.2f}/{res['cfg'].mu * res['cfg'].g:.2f} m/s^2 | "
-            f"Mean solve: {np.mean(res['solve_times_ms']):.2f} ms | "
-            f"Mean plan/SFC: {np.mean(res['planner_times_ms']):.2f} ms"
-        )
 
 
 if __name__ == "__main__":
