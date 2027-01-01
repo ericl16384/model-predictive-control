@@ -20,5 +20,6 @@
 3. **Track TODOs first:** Record any issues worth fixing and follow-up items in `README.md` under `## TODO` (never as inline `TODO` comments in code) and commit them on the PR branch.
 4. **Plan, fix & test:** Make a focused plan to address the recorded TODOs, implement the scoped fixes and targeted automated tests, remove completed TODO bullets from `README.md` (keeping broader follow-ups open), and commit the changes on the PR branch.
 5. **Verify & ask before merging:** Re-run the checks and tests to confirm everything passes, then present a concise summary and ask the user for explicit authorization before merging into `main` (do not merge or push unprompted).
+6. **Manual verification commands in PR descriptions:** When creating a pull request, always include relevant, runnable terminal command(s) that let the reviewer manually verify the specific change or bug fix (for example, for an obstacle-stalling fix, include a command that starts the car slightly upstream of the affected obstacle so the reviewer can directly watch it pass).
 
 
