@@ -35,6 +35,7 @@ import numpy as np
 from PIL import Image
 
 from config import (
+    COMPARISON_PRESETS,
     CarConfig,
     SimConfig,
     VisualConfig,
@@ -493,7 +494,6 @@ class _WebVizSession:
                     "ts": _arr_to_list(ts, 3),
                     "v": _arr_to_list(vs, 3),
                     "v_theta": _arr_to_list(d["v_theta"][:nr], 3),
-                    "vcap_0": _arr_to_list(d["vcap_0"][:nr], 3),
                     "a_brake": _xy_to_lists(ab_x, ab_y, 3),
                     "a_accel": _xy_to_lists(aa_x, aa_y, 3),
                     "a_other": _xy_to_lists(ao_x, ao_y, 3),
@@ -604,7 +604,7 @@ class _WebVizSession:
                     + d["planner_ms"][f] + d["other_ms"][f]
                 )
                 hud = (
-                    f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{d['vcap_0'][f]:4.1f} m/s | {dist_str} | "
+                    f"t = {t_now:4.1f} s | v = {v:4.1f} m/s | {dist_str} | "
                     f"front = {d['d_visible'][f]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}\n"
                     f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {d['min_clearance'][f]:+5.2f} m | "
                     f"free = {d['mapped_free_area'][f]:5.0f} m² | mode = {fs_label} | "
@@ -1768,18 +1768,16 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         ymin: -0.5, ymax: c0.max_speed * 1.10, ylabel: "Vel [m/s]", showXAxis: false,
         hlines: [{ y: c0.max_speed, color: "red", lw: 0.5 * lwS, dash: [2, 2] }],
         legend: {
-          align: "lower-right", ncol: 3, fontSize: 8.6,
+          align: "lower-right", ncol: 2, fontSize: 8.6,
           items: [
             { kind: "line", color: "#1f77b4", lw: 1.2, label: "v" },
             { kind: "line", color: "#ff7f0e", lw: 1.0, dash: [4, 2], label: "v_theta" },
-            { kind: "line", color: "#b22222", lw: 1.0, dash: [4, 2, 1, 2], label: "v_cap(0)" },
           ],
         },
         drawBody: (ctx, xFn, yFn) => {
           if (!td || td.empty) return;
           drawPolyline(ctx, td.ts, td.v, xFn, yFn, { color: "#1f77b4", lw: 0.85 * lwS });
           drawPolyline(ctx, td.ts, td.v_theta, xFn, yFn, { color: "#ff7f0e", lw: 0.7 * lwS, dash: [4, 2] });
-          drawPolyline(ctx, td.ts, td.vcap_0, xFn, yFn, { color: "#b22222", lw: 0.75 * lwS, dash: [5, 2, 1.5, 2] });
         },
       });
 
@@ -2429,8 +2427,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
     parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "sfc_poly", "sfc_algo", "smooth", "wall", "vis", "tail", "cubic_cushion"], default=None, help="Run a live multi-car A/B comparison preset")
-    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
+    parser.add_argument("--compare-preset", choices=list(COMPARISON_PRESETS), default=None, help="Run a live multi-car A/B comparison preset")
+    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=Poly SFC,sfc_expansion_mode=polygon_decomp'")
     parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
     parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
     parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")

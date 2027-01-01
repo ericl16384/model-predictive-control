@@ -1,8 +1,8 @@
 """
-Stage 7 Visualization: Live-Streaming & Playback 2D Track + Pure-Greyscale Log-Odds
-Occupancy Grid + Spline-Indexed Convex Polygon SFCs (horizon & fainter contingency tail) +
-Local Min-Curvature B-Spline + Active Perception Visibility Gradient + Current LiDAR Hits +
-3-Circle Footprint + Color-Coded MPCC Horizon, 4-Panel Telemetry (Velocity + v_cap(theta_0),
+Stage 8 Visualization: Live-Streaming & Playback 2D Track + Pure-Greyscale Log-Odds
+Occupancy Grid + Strictly FREE-Only Convex Polygon SFCs (horizon & fainter contingency tail) +
+Local B-Spline + Active Perception Visibility Gradient + Current LiDAR Hits +
+3-Circle Footprint + Color-Coded MPCC Horizon, 4-Panel Telemetry (Velocity,
 Color-Coded Acceleration, Steering, Compute-Time Profiler), optional Kamm's Circle, and
 Multi-Car Side-by-Side Comparison (Overlay & deprecated Tiled modes).
 Depends on `config.py`, `world.py`, `sim.py`, `save_load.py`, and `viz_components.py`.
@@ -20,6 +20,7 @@ from matplotlib.patches import Circle, Rectangle
 from matplotlib.widgets import Button
 
 from config import (
+    COMPARISON_PRESETS,
     CarConfig,
     SimConfig,
     VisualConfig,
@@ -257,7 +258,6 @@ def animate_results(
     ax_v = fig.add_subplot(gs_right[0])
     (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=0.75 * lw_scale, label="v")
     (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=0.6 * lw_scale, label="v_theta")
-    (vcap_line,) = ax_v.plot([], [], color="#b22222", ls="-.", lw=0.65 * lw_scale, label="v_cap(0)")
     ax_v.axhline(cfg.max_speed, color="red", ls=":", lw=0.5 * lw_scale)
     cursor_v = ax_v.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_v.set_xlim(0.0, t_end)
@@ -265,7 +265,7 @@ def animate_results(
     ax_v.set_ylabel("Vel [m/s]")
     ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
-    ax_v.legend(loc="lower right", fontsize=7.2, ncol=3)
+    ax_v.legend(loc="lower right", fontsize=7.2, ncol=2)
 
     ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
     (a_other_line,) = ax_a.plot([], [], color="#ff7f0e", lw=0.8 * lw_scale, zorder=3.0, label="a: other")
@@ -360,7 +360,7 @@ def animate_results(
     all_artists = [
         hud_text,
         *map_artists,
-        v_line, vt_line, vcap_line, cursor_v,
+        v_line, vt_line, cursor_v,
         power_line, a_other_line, a_accel_line, a_brake_line, cursor_a,
         steer_line, cursor_delta,
         bar_solve, bar_lidar, bar_grid, bar_planner, bar_other, dt_cap_line, cursor_prof, prof_legend,
@@ -446,7 +446,6 @@ def animate_results(
         grid_ms = data["grid_ms"]
         planner_ms = data["planner_ms"]
         other_ms = data["other_ms"]
-        vcap_0_arr = data["vcap_0"]
 
         if n_ready != play["last_plotted"]:
             ts = t_all[:n_ready]
@@ -456,7 +455,6 @@ def animate_results(
 
             v_line.set_data(ts, vs)
             vt_line.set_data(ts, data["v_theta"][:n_ready])
-            vcap_line.set_data(ts, vcap_0_arr[:n_ready])
 
             (ab_x, ab_y), (aa_x, aa_y), (ao_x, ao_y) = _split_accel_by_limit(ts, a_long_arr, a_lat_arr, cfg)
             a_brake_line.set_data(ab_x, ab_y)
@@ -518,7 +516,7 @@ def animate_results(
             gen_tag += " [PAUSED]"
         tot_ms_f = solve_ms[frame] + lidar_ms[frame] + grid_ms[frame] + planner_ms[frame] + other_ms[frame]
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{vcap_0_arr[frame]:4.1f} m/s | {dist_str} | "
+            f"t = {t_now:4.1f} s | v = {v:4.1f} m/s | {dist_str} | "
             f"front = {data['d_visible'][frame]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}\n"
             f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {data['min_clearance'][frame]:+5.2f} m | "
             f"free = {data['mapped_free_area'][frame]:5.0f} m² | mode = {fs_label} | "
@@ -1287,8 +1285,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
     parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "sfc_poly", "sfc_algo", "smooth", "wall", "vis", "tail", "cubic_cushion"], default=None, help="Run a live multi-car A/B comparison preset")
-    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
+    parser.add_argument("--compare-preset", choices=list(COMPARISON_PRESETS), default=None, help="Run a live multi-car A/B comparison preset")
+    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=Poly SFC,sfc_expansion_mode=polygon_decomp'")
     parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
     parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
     parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")

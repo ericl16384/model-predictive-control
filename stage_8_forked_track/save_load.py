@@ -1,7 +1,7 @@
 """
-Stage 7 Incremental atomic checkpointing, loading, and thread-safe live simulation buffer.
-Includes Stage 7 telemetry: planner/SFC compute timings, v_cap(theta_0), active perception
-visibility gradient g_vis, local B-spline control points, and per-knot SFC rectangle corners.
+Stage 8 Incremental atomic checkpointing, loading, and thread-safe live simulation buffer.
+Includes telemetry for planner/SFC compute timings, active perception visibility gradient g_vis,
+local B-spline control points, per-knot SFC polygon corners, and contingency braking tail.
 Depends only on `config.py`.
 """
 
@@ -81,7 +81,7 @@ def save_checkpoint(
     n_completed: int,
     resume_state: dict,
 ) -> None:
-    """Atomically saves simulation logs (including Stage 7 SFCs, v_cap, g_vis & timings) to `.npz`."""
+    """Atomically saves simulation logs (including Stage 8 SFCs, contingency tail, g_vis & timings) to `.npz`."""
     path = Path(filepath)
     if path.suffix != ".npz":
         path = path.with_suffix(".npz")
@@ -138,8 +138,7 @@ def save_checkpoint(
         "lidar_hits": logs["lidar_hits"][:n_completed],
         "mapped_free_area": logs["mapped_free_area"][:n_completed],
         "mapped_occ_area": logs["mapped_occ_area"][:n_completed],
-        # Stage 7: safe speed cap, visibility gradient, local B-spline & SFCs
-        "vcap_0": logs["vcap_0"][:n_completed],
+        # Stage 8: visibility gradient, local B-spline, SFCs & contingency tail
         "g_vis": logs["g_vis"][:n_completed],
         "bspline_ctrl": logs["bspline_ctrl"][:n_completed],
         "sfc_corners": logs["sfc_corners"][:n_completed],
@@ -176,6 +175,7 @@ def load_checkpoint(filepath: str | Path) -> dict:
         cfg = config_from_json(str(d["cfg_json"].item()))
         n_completed = int(d["n_completed"].item())
         periodic = bool(d["periodic"].item())
+        n_tail_steps = cfg.contingency_knots + 1
         obstacles = _decode_opt(d["track_obstacles"]) if "track_obstacles" in d else None
         track = {
             "center": np.array(d["track_center"]),
@@ -224,7 +224,6 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "lidar_hits": np.array(d["lidar_hits"]),
             "mapped_free_area": np.array(d["mapped_free_area"]),
             "mapped_occ_area": np.array(d["mapped_occ_area"]),
-            "vcap_0": np.array(d["vcap_0"]) if "vcap_0" in d else np.full(n_completed, cfg.max_speed),
             "g_vis": np.array(d["g_vis"]) if "g_vis" in d else np.zeros((n_completed, 2)),
             "bspline_ctrl": (
                 np.array(d["bspline_ctrl"])
@@ -239,12 +238,12 @@ def load_checkpoint(filepath: str | Path) -> dict:
             "sfc_tail_corners": (
                 np.array(d["sfc_tail_corners"])
                 if "sfc_tail_corners" in d
-                else np.full((n_completed, cfg.contingency_knots, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
+                else np.full((n_completed, n_tail_steps, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
             ),
             "contingency_preds": (
                 np.array(d["contingency_preds"])
                 if "contingency_preds" in d
-                else np.full((n_completed, 5, cfg.contingency_knots + 1), np.nan, dtype=np.float32)
+                else np.full((n_completed, 5, n_tail_steps + 1), np.nan, dtype=np.float32)
             ),
         }
         resume_state = {
@@ -287,7 +286,7 @@ class LiveSimBuffer:
         "failsafe_mode", "converged",
         "lidar_origins", "lidar_angles", "lidar_ranges", "lidar_hits",
         "mapped_free_area", "mapped_occ_area",
-        "vcap_0", "g_vis", "bspline_ctrl", "sfc_corners", "sfc_tail_corners", "contingency_preds",
+        "g_vis", "bspline_ctrl", "sfc_corners", "sfc_tail_corners", "contingency_preds",
     )
 
     def __init__(
@@ -341,13 +340,13 @@ class LiveSimBuffer:
         self.mapped_free_area = np.zeros(n_steps, dtype=np.float64)
         self.mapped_occ_area = np.zeros(n_steps, dtype=np.float64)
 
-        # Stage 7 local spline, SFCs, v_cap, and active perception logs
-        self.vcap_0 = np.full(n_steps, cfg.max_speed, dtype=np.float64)
+        # Local spline, SFCs, contingency braking tail (1 coast + N_b braking), and active perception logs
+        n_tail_steps = cfg.contingency_knots + 1
         self.g_vis = np.zeros((n_steps, 2), dtype=np.float64)
         self.bspline_ctrl = np.zeros((n_steps, 2, cfg.bspline_n_ctrl), dtype=np.float32)
         self.sfc_corners = np.full((n_steps, cfg.horizon, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
-        self.sfc_tail_corners = np.full((n_steps, cfg.contingency_knots, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
-        self.contingency_preds = np.full((n_steps, 5, cfg.contingency_knots + 1), np.nan, dtype=np.float32)
+        self.sfc_tail_corners = np.full((n_steps, n_tail_steps, cfg.sfc_k_max, 2), np.nan, dtype=np.float32)
+        self.contingency_preds = np.full((n_steps, 5, n_tail_steps + 1), np.nan, dtype=np.float32)
 
         self.n_completed: int = 0
         self.done: bool = False
@@ -363,8 +362,13 @@ class LiveSimBuffer:
                 if name in logs:
                     dst = getattr(self, name)
                     src = logs[name][:n_completed]
-                    if name in ("sfc_corners", "sfc_tail_corners") and src.ndim == 4 and src.shape[2] < dst.shape[2]:
-                        dst[:n_completed, :, : src.shape[2], :] = src
+                    if name in ("sfc_corners", "sfc_tail_corners") and src.ndim == 4:
+                        n1 = min(src.shape[1], dst.shape[1])
+                        n2 = min(src.shape[2], dst.shape[2])
+                        dst[:n_completed, :n1, :n2, :] = src[:, :n1, :n2, :]
+                    elif name == "contingency_preds" and src.ndim == 3:
+                        n2 = min(src.shape[2], dst.shape[2])
+                        dst[:n_completed, :, :n2] = src[:, :, :n2]
                     else:
                         dst[:n_completed] = src
             self.n_completed = n_completed
@@ -426,7 +430,7 @@ def default_event_log_path(save_path: str | Path | None) -> Path:
 
 
 class SimEventLogger:
-    """Immediate-flush plain-text event logger for notable Stage 7 simulation events."""
+    """Immediate-flush plain-text event logger for notable Stage 8 simulation events."""
 
     def __init__(self, filepath: str | Path, cfg: SimConfig, *, append: bool = False):
         self.filepath = Path(filepath)
@@ -439,8 +443,8 @@ class SimEventLogger:
         action = "RESUMED" if append else "STARTED"
         self._fh.write(
             f"=== Stage 8 Event Log {action} {ts} | track={cfg.track_type} "
-            f"| use_sfcs={cfg.use_sfcs} use_contingency_tail={cfg.use_contingency_tail} "
-            f"use_vcap={cfg.use_vcap} bspline_smooth_iters={cfg.bspline_smooth_iters} "
+            f"| sfc_mode={cfg.sfc_expansion_mode} use_contingency_tail={cfg.use_contingency_tail} "
+            f"w_vis={cfg.w_vis} bspline_smooth_iters={cfg.bspline_smooth_iters} "
             f"w_wall={cfg.w_wall} add_obstacles={cfg.add_obstacles} "
             f"slow_tick_ms={cfg.event_log_slow_tick_ms:.0f} ===\n"
         )

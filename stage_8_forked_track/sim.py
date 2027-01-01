@@ -1,9 +1,10 @@
 """
-Stage 7 Closed-Loop Simulation Runner:
+Stage 8 Closed-Loop Simulation Runner:
 - LiDAR + Conservative Wedge-Rasterized Log-Odds Occupancy Grid
-- Local Algebraic Uniform Cubic B-Spline with Frontier-Frozen Minimum-Curvature Pass
-- Per-Knot Oriented-Rectangle Safe Flight Corridors (SFCs)
-- Multi-Knot Kamm-Aware Backward-Integrated v_cap(theta) + Delayed-Shift Active Perception
+- Local Algebraic Uniform Cubic B-Spline (Zero Solver Rebuilds)
+- Strictly FREE-Only Convex Polygon Safe Flight Corridors (SFCs)
+- Embedded Contingency Braking Tail with SFC-Native Coasting Step (`t_delay`)
+- Virtual-Probe Active Blind-Corner Perception (`g_vis`)
 - 3-Circle Collision Verifier (Walls + Circular Obstacles), Numerical Failsafe Ladder,
   Per-Component Compute Timing Profiler, and Live/Resumable Execution.
 Depends on `config.py`, `mpc.py`, `world.py`, and `save_load.py`.
@@ -27,7 +28,7 @@ from world import (
     build_local_bspline,
     build_track,
     build_wall_segments,
-    compute_kamm_vcap,
+    estimate_free_frontier_along_bspline,
     estimate_visibility_gradient,
     eval_uniform_cubic_bspline_2d,
     extract_oriented_rectangle_sfcs,
@@ -281,8 +282,8 @@ def _run_loop(
     else:
         occ_grid.mark_footprint_free(buf.states[0, 0], buf.states[0, 1], buf.states[0, 2])
 
-    # Zero-rebuild Stage 7 MPCC (spline only used when diagnostic toggle cfg.use_sfcs=False)
-    mpc = KinematicMPCC(cfg, spline=spline)
+    # Zero-rebuild Stage 8 MPCC (strictly FREE-only SFCs + coasting-step contingency tail)
+    mpc = KinematicMPCC(cfg)
     mpc.set_warm_start(resume_state.get("mpc_warm_start"))
     plant_rk4 = build_rk4_integrator(cfg.wheelbase, cfg.dt)
 
@@ -296,6 +297,7 @@ def _run_loop(
     last_valid_X = resume_state["last_valid_X"]
     last_valid_V_theta = resume_state["last_valid_V_theta"]
     last_valid_X_b = None
+    n_tail_steps = cfg.contingency_knots + 1  # 1 coasting step (t_delay) + N_b braking steps
 
     fs_names = ("NOMINAL", "SHIFTED", "FAILSAFE_BRAKE")
     prev_fs_mode = 0 if fail_count == 0 else (1 if fail_count == 1 else 2)
@@ -350,21 +352,19 @@ def _run_loop(
             scan = lidar.scan(state[0], state[1], state[2], tick=k)
             lidar_ms = (time.perf_counter() - t0_lidar) * 1000.0
 
-            # 2. Occupancy grid update (conservative wedge rasterization) + spline frontier
+            # 2. Occupancy grid update (conservative wedge rasterization)
             t0_grid = time.perf_counter()
             occ_grid.update(scan["origin"], scan["endpoints"], scan["hits"])
-            theta_frontier, frontier_xy = occ_grid.compute_spline_frontier(theta, spline)
             free_area, occ_area = occ_grid.mapped_areas()
             grid_ms = (time.perf_counter() - t0_grid) * 1000.0
 
-            # 3. Stage 7 Bridge Helpers: local B-spline, SFCs, Kamm v_cap, active perception g_vis
+            # 3. Local B-spline, strictly FREE-only SFCs, SFC-derived frontier & active perception g_vis
             t0_plan = time.perf_counter()
             local_sp = build_local_bspline(
-                state[0], state[1], theta, theta_frontier, spline, occ_grid, cfg
+                state[0], state[1], theta, spline, occ_grid, cfg
             )
             ctrl_pts = local_sp["ctrl_pts"]
             theta_loc0 = local_sp["theta_loc0"]
-            theta_frontier_loc = local_sp["theta_frontier_loc"]
 
             if (
                 last_valid_X is not None
@@ -404,76 +404,87 @@ def _run_loop(
                 seed_xy = pos_s.T
                 seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
 
-            sfc_tail_corners = np.full((cfg.contingency_knots, cfg.sfc_k_max, 2), np.nan, dtype=np.float64)
+            sfc_tail_corners = np.full((n_tail_steps, cfg.sfc_k_max, 2), np.nan, dtype=np.float64)
             sfc_b_Ax = None
             sfc_b_Ay = None
             sfc_b_b = None
 
-            if cfg.use_sfcs:
-                if cfg.use_contingency_tail:
-                    if (
-                        last_valid_X_b is not None
-                        and fail_count <= 1
-                        and last_valid_X_b.shape == (5, cfg.contingency_knots + 1)
-                    ):
-                        tail_seed_xy = last_valid_X_b[:2, 1:].T
-                        tail_seed_headings = last_valid_X_b[2, 1:]
-                        seg_d = np.hypot(np.diff(last_valid_X_b[0, :]), np.diff(last_valid_X_b[1, :]))
-                        s_tail = float(s_seed[-1]) + np.cumsum(seg_d)
-                    else:
-                        v_curr = max(float(last_valid_X[3, -1]) if last_valid_X is not None else float(state[3]), 0.0)
-                        a_dec = cfg.a_brake_safe
-                        s_tail = np.empty(cfg.contingency_knots, dtype=np.float64)
-                        s_acc = float(s_seed[-1])
-                        for j in range(cfg.contingency_knots):
-                            v_next = max(0.0, v_curr - a_dec * cfg.contingency_dt)
-                            s_acc += 0.5 * (v_curr + v_next) * cfg.contingency_dt
-                            s_tail[j] = s_acc
-                            v_curr = v_next
-                        pos_t, dpos_t, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_tail / cfg.bspline_ctrl_ds)
-                        tail_seed_xy = pos_t.T
-                        tail_seed_headings = np.arctan2(dpos_t[1], dpos_t[0])
-
-                if cfg.sfc_expansion_mode == "polygon_decomp":
-                    s_end_loc = (
-                        max(float(np.max(s_seed)), float(np.max(s_tail)) if cfg.use_contingency_tail else 0.0)
-                        + cfg.sfc_station_ds
-                    )
-                    poly_seq = extract_spline_indexed_polygon_sfcs(
-                        ctrl_pts,
-                        max(0.0, theta_loc0 - cfg.sfc_station_ds),
-                        s_end_loc,
-                        occ_grid,
-                        cfg,
-                    )
-                    sfc_Ax, sfc_Ay, sfc_b, sfc_corners = assign_knots_to_sfcs(
-                        seed_xy, s_seed, poly_seq, cfg
-                    )
-                    if cfg.use_contingency_tail:
-                        sfc_b_Ax, sfc_b_Ay, sfc_b_b, sfc_tail_corners = assign_knots_to_sfcs(
-                            tail_seed_xy, s_tail, poly_seq, cfg
-                        )
+            if cfg.use_contingency_tail:
+                if (
+                    last_valid_X_b is not None
+                    and fail_count <= 1
+                    and last_valid_X_b.shape == (5, n_tail_steps + 1)
+                ):
+                    tail_seed_xy = last_valid_X_b[:2, 1:].T
+                    tail_seed_headings = last_valid_X_b[2, 1:]
+                    seg_d = np.hypot(np.diff(last_valid_X_b[0, :]), np.diff(last_valid_X_b[1, :]))
+                    s_tail = float(s_seed[-1]) + np.cumsum(seg_d)
                 else:
-                    sfc_Ax, sfc_Ay, sfc_b, sfc_corners = extract_oriented_rectangle_sfcs(
-                        seed_xy, seed_headings, occ_grid, cfg
-                    )
-                    if cfg.use_contingency_tail:
-                        sfc_b_Ax, sfc_b_Ay, sfc_b_b, sfc_tail_corners = extract_oriented_rectangle_sfcs(
-                            tail_seed_xy, tail_seed_headings, occ_grid, cfg
-                        )
-            else:
-                sfc_Ax = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
-                sfc_Ay = np.zeros((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
-                sfc_b = np.ones((cfg.sfc_k_max, cfg.horizon), dtype=np.float64)
-                sfc_corners = np.full((cfg.horizon, cfg.sfc_k_max, 2), np.nan, dtype=np.float64)
-            if cfg.use_vcap:
-                vcap_ctrl, vcap_0 = compute_kamm_vcap(ctrl_pts, theta_loc0, theta_frontier_loc, cfg)
-            else:
-                vcap_ctrl = np.full(cfg.vcap_n_knots, cfg.max_speed, dtype=np.float64)
-                vcap_0 = float(cfg.max_speed)
-            g_vis = estimate_visibility_gradient(
-                state[0], state[1], state[2], theta, theta_frontier, spline, occ_grid, cfg
+                    v_curr = max(float(last_valid_X[3, -1]) if last_valid_X is not None else float(state[3]), 0.0)
+                    a_dec = cfg.a_brake_safe
+                    s_tail = np.empty(n_tail_steps, dtype=np.float64)
+                    # Coasting step of duration t_delay at constant speed v_curr
+                    s_acc = float(s_seed[-1]) + v_curr * cfg.t_delay
+                    s_tail[0] = s_acc
+                    for j in range(cfg.contingency_knots):
+                        v_next = max(0.0, v_curr - a_dec * cfg.contingency_dt)
+                        s_acc += 0.5 * (v_curr + v_next) * cfg.contingency_dt
+                        s_tail[j + 1] = s_acc
+                        v_curr = v_next
+                    pos_t, dpos_t, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_tail / cfg.bspline_ctrl_ds)
+                    tail_seed_xy = pos_t.T
+                    tail_seed_headings = np.arctan2(dpos_t[1], dpos_t[0])
+
+            s_horizon_tail = max(
+                float(np.max(s_seed)),
+                float(np.max(s_tail)) if cfg.use_contingency_tail else 0.0,
             )
+            s_end_loc = max(
+                s_horizon_tail + cfg.sfc_station_ds,
+                theta_loc0 + cfg.lidar_range + cfg.vis_probe_max_ahead,
+            )
+            s_scan_start = max(0.0, theta_loc0 - cfg.sfc_station_ds)
+
+            if cfg.sfc_expansion_mode == "polygon_decomp":
+                poly_seq = extract_spline_indexed_polygon_sfcs(
+                    ctrl_pts,
+                    s_scan_start,
+                    s_end_loc,
+                    occ_grid,
+                    cfg,
+                    fallback_pose=(float(state[0]), float(state[1]), float(state[2])),
+                )
+                sfc_Ax, sfc_Ay, sfc_b, sfc_corners = assign_knots_to_sfcs(
+                    seed_xy, s_seed, poly_seq, cfg
+                )
+                if cfg.use_contingency_tail:
+                    sfc_b_Ax, sfc_b_Ay, sfc_b_b, sfc_tail_corners = assign_knots_to_sfcs(
+                        tail_seed_xy, s_tail, poly_seq, cfg
+                    )
+                last_poly = poly_seq[-1]
+                theta_frontier_loc = float(last_poly["s_front"])
+                theta_frontier = local_sp["s_start"] + theta_frontier_loc
+                frontier_xy = last_poly["p_front"].copy()
+                hit_frontier = bool(last_poly.get("hit_frontier", False))
+            else:
+                sfc_Ax, sfc_Ay, sfc_b, sfc_corners = extract_oriented_rectangle_sfcs(
+                    seed_xy, seed_headings, occ_grid, cfg
+                )
+                if cfg.use_contingency_tail:
+                    sfc_b_Ax, sfc_b_Ay, sfc_b_b, sfc_tail_corners = extract_oriented_rectangle_sfcs(
+                        tail_seed_xy, tail_seed_headings, occ_grid, cfg
+                    )
+                theta_frontier_loc, frontier_xy, hit_frontier = estimate_free_frontier_along_bspline(
+                    ctrl_pts, s_scan_start, s_end_loc, occ_grid, cfg
+                )
+                theta_frontier = local_sp["s_start"] + theta_frontier_loc
+
+            if hit_frontier:
+                g_vis = estimate_visibility_gradient(
+                    state[0], state[1], state[2], theta, theta_frontier, spline, occ_grid, cfg
+                )
+            else:
+                g_vis = np.zeros(2, dtype=np.float64)
             planner_ms = (time.perf_counter() - t0_plan) * 1000.0
 
             clr = compute_min_wall_clearance(
@@ -504,10 +515,7 @@ def _run_loop(
                     sfc_Ax,
                     sfc_Ay,
                     sfc_b,
-                    vcap_ctrl,
                     g_vis,
-                    s_start=local_sp["s_start"],
-                    theta_frontier_loc=theta_frontier_loc,
                     sfc_b_Ax=sfc_b_Ax,
                     sfc_b_Ay=sfc_b_Ay,
                     sfc_b_b=sfc_b_b,
@@ -546,7 +554,7 @@ def _run_loop(
             elif last_valid_X_b is not None:
                 X_b_log = last_valid_X_b
             else:
-                X_b_log = np.full((5, cfg.contingency_knots + 1), np.nan, dtype=np.float64)
+                X_b_log = np.full((5, n_tail_steps + 1), np.nan, dtype=np.float64)
 
             step_state = state
             next_state = np.array(plant_rk4(state, u_cmd)).flatten()
@@ -556,6 +564,7 @@ def _run_loop(
 
             tick_total_ms = (time.perf_counter() - t_tick_start) * 1000.0
             other_ms = max(0.0, tick_total_ms - sol["solve_ms"] - lidar_ms - grid_ms - planner_ms)
+            d_vis_step = max(0.0, theta_frontier - theta)
 
             buf.record_step(
                 k,
@@ -576,7 +585,7 @@ def _run_loop(
                 other_times_ms=other_ms,
                 theta_frontier=theta_frontier,
                 frontier_xy=frontier_xy,
-                d_visible=theta_frontier - theta,
+                d_visible=d_vis_step,
                 min_clearance=clr,
                 collisions=clr < 0.0,
                 s_wall_max=sol["s_wall_max"],
@@ -590,7 +599,6 @@ def _run_loop(
                 lidar_hits=scan["hits"],
                 mapped_free_area=free_area,
                 mapped_occ_area=occ_area,
-                vcap_0=vcap_0,
                 g_vis=g_vis,
                 bspline_ctrl=ctrl_pts.astype(np.float32),
                 sfc_corners=sfc_corners.astype(np.float32),
@@ -601,7 +609,7 @@ def _run_loop(
             if event_log is not None:
                 t_sim = k * cfg.dt
                 lap = total_progress / spline.length
-                d_vis = theta_frontier - theta
+                d_vis = d_vis_step
                 r_status = sol.get("return_status", "unknown")
                 r_iter = sol.get("iter_count", -1)
                 r_pr = sol.get("inf_pr", float("nan"))
@@ -715,7 +723,7 @@ def start_live_simulation(
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
         f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | "
-        f"gamma={buf.cfg.vis_shift_gamma} | save={save_path} | event_log={resolved_log_str}"
+        f"w_vis={buf.cfg.w_vis} | save={save_path} | event_log={resolved_log_str}"
     )
 
     if not generate or spline is None or buf.n_completed >= buf.n_steps:
@@ -754,7 +762,7 @@ def run_simulation(
         f"[Note] Stage 8 | Car='{buf.cfg.car_name}' | Track='{buf.cfg.track_type}' (obs={buf.cfg.add_obstacles}) | "
         f"steps={buf.n_completed}/{buf.n_steps} | "
         f"LiDAR={buf.cfg.lidar_n_rays} rays/{buf.cfg.lidar_fov_deg:.0f} deg ({buf.cfg.lidar_range:.0f} m) | "
-        f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | gamma={buf.cfg.vis_shift_gamma} | "
+        f"B-spline M={buf.cfg.bspline_n_ctrl} | SFC K={buf.cfg.sfc_k_max} | w_vis={buf.cfg.w_vis} | "
         f"event_log={resolved_log_str}"
     )
     if spline is not None and buf.n_completed < buf.n_steps:

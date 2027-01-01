@@ -1,9 +1,9 @@
 """
-Stage 7 World & Track Generators (with Asymmetric Variable-Width Profiles and Circular Obstacles),
-2D LiDAR Sensor, Raw Log-Odds Occupancy Grid with Conservative Geometric Wedge Rasterization,
-and Stage 7 Bridge Helpers (Local Uniform Cubic B-Spline + Frontier-Frozen Minimum-Curvature Pass,
-Oriented-Rectangle SFC Extractor, Kamm-Aware Multi-Knot v_cap Envelope, and Virtual-Probe
-Active Perception Visibility Gradient).
+Stage 8 World & Track Generators (with Asymmetric Variable-Width Profiles, Multi-Branch Wall
+Unions, and Circular Obstacles), 2D LiDAR Sensor, Raw Log-Odds Occupancy Grid with Conservative
+Geometric Wedge Rasterization, and Local Planning Helpers (Uniform Cubic B-Spline + Optional
+Minimum-Curvature Pass, Strictly FREE-Only Convex Polygon / Oriented-Rectangle SFC Extractors,
+and Virtual-Probe Active Perception Visibility Gradient).
 Depends only on `config.py`.
 """
 
@@ -99,24 +99,6 @@ def eval_uniform_cubic_bspline_2d(
     if scalar:
         return pos[:, 0], dpos[:, 0], ddpos[:, 0]
     return pos, dpos, ddpos
-
-
-def eval_uniform_cubic_bspline_1d(ctrl_vals: np.ndarray, u: np.ndarray | float) -> np.ndarray | float:
-    """
-    Evaluates a 1D uniform cubic B-spline with control values `ctrl_vals` of shape (M_v,)
-    at parameter `u` clamped to [0, M_v - 3].
-    """
-    scalar = np.ndim(u) == 0
-    u_arr = np.atleast_1d(np.asarray(u, dtype=np.float64))
-    M_v = len(ctrl_vals)
-    u_c = np.clip(u_arr, 0.0, float(M_v - 3))
-    idx = np.arange(M_v, dtype=np.float64)
-    s = u_c[None, :] - (idx[:, None] - 3.0)
-    B, _, _ = _bspline3_basis_and_derivs(s)
-    vals = ctrl_vals @ B
-    if scalar:
-        return float(vals[0])
-    return vals
 
 
 # --- Track Waypoint & Profile Generators ---
@@ -1102,71 +1084,6 @@ class OccupancyGrid:
         n_occ = int(np.sum(self.log_odds >= self.cfg.log_odds_occ_thresh))
         return n_free * cell_area, n_occ * cell_area
 
-    def compute_spline_frontier(self, theta: float, spline) -> tuple[float, np.ndarray]:
-        """
-        Walks forward along `spline` from `theta` and checks a footprint-wide lateral band
-        (without baking inflation into the raw grid). Stops at the first cell that is not
-        confirmed FREE (either UNKNOWN or OCCUPIED).
-        """
-        xr0, yr0, _, _, _ = spline.eval_point(theta)
-        max_s = (
-            self.cfg.frontier_scan_max
-            if spline.periodic
-            else min(self.cfg.frontier_scan_max, max(0.0, spline.length - theta))
-        )
-        if max_s <= 1e-6:
-            return theta, np.array([xr0, yr0], dtype=np.float64)
-
-        ds = self.res
-        s_start = min(self.cfg.lidar_mount_offset, max_s)
-        s_samples = np.arange(s_start, max_s + 1e-9, ds)
-        if s_samples.size == 0 or s_samples[-1] < max_s - 1e-6:
-            s_samples = np.append(s_samples, max_s)
-
-        s_query = theta + s_samples
-        if spline.periodic:
-            s_mod = np.mod(s_query, spline.length)
-            s_lut = np.append(spline._s_lut, spline.length)
-            x_lut = np.append(spline._x_lut, spline._x_lut[0])
-            y_lut = np.append(spline._y_lut, spline._y_lut[0])
-            tx_lut = np.append(spline._tx_lut, spline._tx_lut[0])
-            ty_lut = np.append(spline._ty_lut, spline._ty_lut[0])
-        else:
-            s_mod = np.clip(s_query, 0.0, spline.length)
-            s_lut = spline._s_lut
-            x_lut = spline._x_lut
-            y_lut = spline._y_lut
-            tx_lut = spline._tx_lut
-            ty_lut = spline._ty_lut
-
-        xc = np.interp(s_mod, s_lut, x_lut)
-        yc = np.interp(s_mod, s_lut, y_lut)
-        tx = np.interp(s_mod, s_lut, tx_lut)
-        ty = np.interp(s_mod, s_lut, ty_lut)
-        t_norm = np.hypot(tx, ty) + 1e-12
-        nx = -ty / t_norm
-        ny = tx / t_norm
-
-        band_hw = self.cfg.circle_radius + self.cfg.wall_hard_pad
-        n_lat = int(np.ceil(2.0 * band_hw / (0.5 * self.res))) + 1
-        lat_offsets = np.linspace(-band_hw, band_hw, n_lat)
-
-        px = xc[:, None] + nx[:, None] * lat_offsets[None, :]
-        py = yc[:, None] + ny[:, None] * lat_offsets[None, :]
-        cell_free = self.is_free(px, py)
-        band_free = np.all(cell_free, axis=1)
-
-        if np.all(band_free):
-            best_idx = len(s_samples) - 1
-            return theta + float(s_samples[best_idx]), np.array([xc[best_idx], yc[best_idx]])
-
-        first_blocked = int(np.argmax(~band_free))
-        if first_blocked == 0:
-            return theta, np.array([xr0, yr0], dtype=np.float64)
-
-        best_idx = first_blocked - 1
-        return theta + float(s_samples[best_idx]), np.array([xc[best_idx], yc[best_idx]])
-
     def to_rgb(self) -> np.ndarray:
         """
         Renders the log-odds grid as a pure-greyscale (H, W, 3) uint8 RGB image with
@@ -1254,16 +1171,16 @@ def build_local_bspline(
     x: float,
     y: float,
     theta: float,
-    theta_frontier: float,
     spline,
     occ_grid: OccupancyGrid,
     cfg: SimConfig,
+    theta_frontier: float | None = None,
 ) -> dict:
     """
     Constructs the local M-point uniform cubic B-spline control polygon and applies
-    a frontier-frozen minimum-curvature relaxation pass strictly inside confirmed FREE
+    an optional frontier-frozen minimum-curvature relaxation pass strictly inside confirmed FREE
     space, followed by a dense-sample post-pass clearance check.
-    Returns dict with `ctrl_pts` (2, M), `s_start`, `theta_loc0`, `theta_frontier_loc`.
+    Returns dict with `ctrl_pts` (2, M), `s_start`, `theta_loc0`.
     """
     M = cfg.bspline_n_ctrl
     ds = cfg.bspline_ctrl_ds
@@ -1276,16 +1193,21 @@ def build_local_bspline(
     nx, ny = -ty, tx  # unit left normal
 
     base_pts = np.vstack([bx, by])  # (2, M)
-    theta_frontier_loc = max(0.0, theta_frontier - s_start)
 
-    # Freeze anchor points behind/at car and all points whose support reaches theta_frontier
-    # Control point i affects u in [i-3, i+1], so freeze i if (i - 3) * ds >= theta_frontier_loc
-    # Wait: to guarantee curve at u >= u_frontier is 100% untouched, any point influencing u >= u_frontier
-    # satisfies i + 1 > u_frontier -> i >= floor(u_frontier) - 0 -> freeze i >= ceil(u_frontier) - 1.
-    # More conservatively: freeze i where (i - 1) * ds >= theta_frontier_loc - 2.0 * ds.
     i_min_free = max(2, n_back + 1)
-    u_frontier = theta_frontier_loc / ds
-    i_max_free = min(M - 3, int(np.floor(u_frontier)) - 2)
+    if theta_frontier is not None:
+        theta_frontier_loc = max(0.0, theta_frontier - s_start)
+        u_frontier = theta_frontier_loc / ds
+        i_max_free = min(M - 3, int(np.floor(u_frontier)) - 2)
+    else:
+        # Derive freeze boundary directly from confirmed FREE occupancy along control points
+        free_ctrl = occ_grid.is_free(bx, by)
+        ahead_blocked = np.nonzero(~free_ctrl[i_min_free:])[0]
+        if ahead_blocked.size > 0:
+            first_blk_i = i_min_free + int(ahead_blocked[0])
+            i_max_free = min(M - 3, first_blk_i - 3)
+        else:
+            i_max_free = M - 3
 
     alpha = np.zeros(M, dtype=np.float64)
     ctrl_pts = base_pts.copy()
@@ -1384,7 +1306,6 @@ def build_local_bspline(
         "ctrl_pts": ctrl_pts,
         "s_start": s_start,
         "theta_loc0": theta_loc0,
-        "theta_frontier_loc": theta_frontier_loc,
     }
 
 
@@ -1427,16 +1348,27 @@ def extract_oriented_rectangle_sfcs(
 
     lo_grid = occ_grid.log_odds
     free_thresh = cfg.log_odds_free_thresh
-    occ_thresh = cfg.log_odds_occ_thresh
 
+    has_prev_free = False
     for k in range(N):
         sx, sy = float(seed_xy[k, 0]), float(seed_xy[k, 1])
         psi = float(seed_headings[k])
         tx, ty = np.cos(psi), np.sin(psi)
         nx, ny = -ty, tx
 
-        # Check if seed itself is in confirmed FREE space; if in UNKNOWN space, fall back to OCCUPIED-only
+        # Strictly FREE-only: clamp non-free knots to the last valid FREE rectangle SFC
         seed_free = bool(occ_grid.is_free(np.array([sx]), np.array([sy]))[0])
+        if not seed_free:
+            if has_prev_free:
+                sfc_Ax[:, k] = sfc_Ax[:, k - 1]
+                sfc_Ay[:, k] = sfc_Ay[:, k - 1]
+                sfc_b[:, k] = sfc_b[:, k - 1]
+                sfc_corners[k] = sfc_corners[k - 1]
+                continue
+            nudged, _ = _nudge_point_laterally_to_free(
+                np.array([sx, sy], dtype=np.float64), nx, ny, occ_grid, max_lat, pad_total
+            )
+            sx, sy = float(nudged[0]), float(nudged[1])
 
         ix0 = max(0, int(np.floor((sx - search_r - occ_grid.x_min) / res)))
         ix1 = min(occ_grid.width - 1, int(np.floor((sx + search_r - occ_grid.x_min) / res)))
@@ -1444,16 +1376,11 @@ def extract_oriented_rectangle_sfcs(
         iy1 = min(occ_grid.height - 1, int(np.floor((sy + search_r - occ_grid.y_min) / res)))
 
         sub = lo_grid[iy0 : iy1 + 1, ix0 : ix1 + 1]
-        if seed_free:
-            blk_mask = sub > free_thresh
-            eff_max_lat = max_lat
-            eff_max_fwd = max_fwd
-            eff_max_back = max_back
-        else:
-            blk_mask = sub >= occ_thresh
-            eff_max_lat = min(max_lat, 5.0)
-            eff_max_fwd = min(max_fwd, 6.0)
-            eff_max_back = min(max_back, 4.0)
+        blk_mask = sub > free_thresh
+        eff_max_lat = max_lat
+        eff_max_fwd = max_fwd
+        eff_max_back = max_back
+        has_prev_free = True
 
         by_idx, bx_idx = np.nonzero(blk_mask)
         if bx_idx.size > 0:
@@ -1741,14 +1668,19 @@ def extract_spline_indexed_polygon_sfcs(
     s_end_loc: float,
     occ_grid: OccupancyGrid,
     cfg: SimConfig,
+    fallback_pose: tuple[float, float, float] | None = None,
 ) -> list[dict]:
     """
-    Extracts a shared spline-indexed sequence of convex polygons (<= `cfg.sfc_k_max` faces)
-    using iterative tangent half-space clipping (DecompUtil / Liu et al. style) seeded on
-    consecutive spline segments spaced by `cfg.sfc_station_ds`.
+    Extracts a shared spline-indexed sequence of strictly FREE-only convex polygons
+    (<= `cfg.sfc_k_max` faces) using iterative tangent half-space clipping (DecompUtil /
+    Liu et al. style) seeded on consecutive spline segments spaced by `cfg.sfc_station_ds`.
+    Both OCCUPIED and UNKNOWN cells are treated as blocking (`log_odds > free_thresh`).
 
     Each returned dict contains:
       - `s_mid`: float local arc-length midpoint of the station segment
+      - `s_front`: float local arc-length forward extent of the confirmed FREE station segment
+      - `p_front`: (2,) world coordinates of the confirmed FREE forward segment endpoint
+      - `hit_frontier`: bool indicating whether the sequence stopped at a non-FREE frontier
       - `Ax`, `Ay`, `b`: (K_max,) world-frame inset half-space arrays (`Ax*x + Ay*y <= b`)
       - `n_faces`: int active face count
       - `verts`: (K_max, 2) world-frame CCW outer polygon vertices (NaN-padded) for visualization
@@ -1776,76 +1708,34 @@ def extract_spline_indexed_polygon_sfcs(
 
     lo_grid = occ_grid.log_odds
     free_thresh = cfg.log_odds_free_thresh
-    occ_thresh = cfg.log_odds_occ_thresh
 
-    poly_seq: list[dict] = []
-    for m in range(n_segs):
-        p0 = pos_edges[:, m].astype(np.float64).copy()
-        p1 = pos_edges[:, m + 1].astype(np.float64).copy()
-        seg_vec = p1 - p0
-        seg_len = float(np.hypot(seg_vec[0], seg_vec[1]))
-        if seg_len > 1e-6:
-            tx, ty = seg_vec[0] / seg_len, seg_vec[1] / seg_len
-        else:
-            d0 = dpos_edges[:, m]
-            dn = float(np.hypot(d0[0], d0[1])) + 1e-12
-            tx, ty = float(d0[0] / dn), float(d0[1] / dn)
-        nx, ny = -ty, tx
-
-        # Nudge station endpoints strictly laterally into confirmed FREE space if blocked
-        p0, free0 = _nudge_point_laterally_to_free(p0, nx, ny, occ_grid, max_lat, pad_total)
-        p1, free1 = _nudge_point_laterally_to_free(p1, nx, ny, occ_grid, max_lat, pad_total)
-
-        # Handle segments inside / straddling the UNKNOWN frontier
-        if free0:
-            use_free_only = True
-            if not free1:
-                dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
-                n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
-                ts = np.linspace(0.0, 1.0, n_chk)
-                mx = p0[0] + ts * (p1[0] - p0[0])
-                my = p0[1] + ts * (p1[1] - p0[1])
-                ok = occ_grid.is_free(mx, my)
-                if not np.all(ok):
-                    first_bad = int(np.argmax(~ok))
-                    last_good = max(0, first_bad - 1)
-                    p1 = np.array([mx[last_good], my[last_good]], dtype=np.float64)
-        elif free1:
-            use_free_only = True
-            dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
-            n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
-            ts = np.linspace(0.0, 1.0, n_chk)
-            mx = p0[0] + ts * (p1[0] - p0[0])
-            my = p0[1] + ts * (p1[1] - p0[1])
-            ok = occ_grid.is_free(mx, my)
-            first_good = int(np.argmax(ok))
-            p0 = np.array([mx[first_good], my[first_good]], dtype=np.float64)
-        else:
-            use_free_only = False
-
-        if use_free_only:
-            eff_max_lat = max_lat
-            eff_long_pad = long_pad
-        else:
-            eff_max_lat = min(max_lat, 5.0)
-            eff_long_pad = min(long_pad, 5.0)
-
+    def _build_free_poly(
+        p0: np.ndarray,
+        p1: np.ndarray,
+        tx_init: float,
+        ty_init: float,
+        s_mid: float,
+        s_front: float,
+        hit_frontier: bool,
+        allow_degenerate: bool = False,
+    ) -> dict | None:
         c = 0.5 * (p0 + p1)
         seg_vec = p1 - p0
         seg_len = float(np.hypot(seg_vec[0], seg_vec[1]))
         h = 0.5 * seg_len
         if seg_len > 1e-6:
             tx, ty = seg_vec[0] / seg_len, seg_vec[1] / seg_len
-            nx, ny = -ty, tx
+        else:
+            tx, ty = tx_init, ty_init
+        nx, ny = -ty, tx
 
-        u_lo = -(h + eff_long_pad)
-        u_hi = h + eff_long_pad
-        v_lo = -eff_max_lat
-        v_hi = eff_max_lat
+        u_lo = -(h + long_pad)
+        u_hi = h + long_pad
+        v_lo = -max_lat
+        v_hi = max_lat
 
-        # World AABB enclosing the rotated local bounding box
-        half_w_x = abs(tx) * (h + eff_long_pad) + abs(nx) * eff_max_lat + res
-        half_w_y = abs(ty) * (h + eff_long_pad) + abs(ny) * eff_max_lat + res
+        half_w_x = abs(tx) * (h + long_pad) + abs(nx) * max_lat + res
+        half_w_y = abs(ty) * (h + long_pad) + abs(ny) * max_lat + res
         ix0 = max(0, int(np.floor((c[0] - half_w_x - occ_grid.x_min) / res)))
         ix1 = min(occ_grid.width - 1, int(np.floor((c[0] + half_w_x - occ_grid.x_min) / res)))
         iy0 = max(0, int(np.floor((c[1] - half_w_y - occ_grid.y_min) / res)))
@@ -1853,7 +1743,7 @@ def extract_spline_indexed_polygon_sfcs(
 
         if ix0 <= ix1 and iy0 <= iy1:
             sub = lo_grid[iy0 : iy1 + 1, ix0 : ix1 + 1]
-            blk_mask = (sub > free_thresh) if use_free_only else (sub >= occ_thresh)
+            blk_mask = sub > free_thresh
             by_idx, bx_idx = np.nonzero(blk_mask)
             if bx_idx.size > 0:
                 wx = occ_grid.x_min + (ix0 + bx_idx + 0.5) * res - c[0]
@@ -1870,7 +1760,6 @@ def extract_spline_indexed_polygon_sfcs(
             u_blk = np.empty(0, dtype=np.float64)
             v_blk = np.empty(0, dtype=np.float64)
 
-        # Initial local CCW bounding box around seed segment [-h, +h] x {0}
         verts_loc = np.array([
             [u_lo, v_lo],
             [u_hi, v_lo],
@@ -1878,7 +1767,6 @@ def extract_spline_indexed_polygon_sfcs(
             [u_lo, v_hi],
         ], dtype=np.float64)
 
-        # Iterative tangent half-space clipping (DecompUtil / Liu et al. style)
         max_clip_iters = 32
         for _ in range(max_clip_iters):
             if u_blk.size == 0:
@@ -1910,6 +1798,8 @@ def extract_spline_indexed_polygon_sfcs(
             v_blk = v_blk[keep]
 
         if verts_loc.shape[0] < 3:
+            if not allow_degenerate:
+                return None
             verts_loc = np.array([
                 [-half_cell, -half_cell],
                 [half_cell, -half_cell],
@@ -1917,21 +1807,17 @@ def extract_spline_indexed_polygon_sfcs(
                 [-half_cell, half_cell],
             ], dtype=np.float64)
 
-        # Inner-subset vertex pruning to enforce <= K_max faces without obstacle leakage
         verts_loc = _prune_convex_polygon_vertices(verts_loc, K_max)
 
-        # Ensure CCW winding order via signed area
         xs_l, ys_l = verts_loc[:, 0], verts_loc[:, 1]
         signed_area2 = float(np.sum(xs_l * np.roll(ys_l, -1) - np.roll(xs_l, -1) * ys_l))
         if signed_area2 < 0.0:
             verts_loc = verts_loc[::-1].copy()
 
-        # Transform CCW vertices to world coordinates
         verts_w = np.empty_like(verts_loc)
         verts_w[:, 0] = c[0] + verts_loc[:, 0] * tx + verts_loc[:, 1] * nx
         verts_w[:, 1] = c[1] + verts_loc[:, 0] * ty + verts_loc[:, 1] * ny
 
-        # Convert CCW edges into inset world-frame outward half-spaces: a_i^T p <= b_i
         centroid = np.mean(verts_w, axis=0)
         Ax = np.zeros(K_max, dtype=np.float64)
         Ay = np.zeros(K_max, dtype=np.float64)
@@ -1948,7 +1834,6 @@ def extract_spline_indexed_polygon_sfcs(
             el = float(np.hypot(ex, ey))
             if el < 1e-9:
                 continue
-            # Right-hand outward normal for CCW edge
             ax = ey / el
             ay = -ex / el
             b_raw = ax * float(v0[0]) + ay * float(v0[1])
@@ -1964,16 +1849,168 @@ def extract_spline_indexed_polygon_sfcs(
         verts_padded = np.full((K_max, 2), np.nan, dtype=np.float64)
         verts_padded[:n_v] = verts_w
 
-        poly_seq.append({
-            "s_mid": float(0.5 * (s_edges[m] + s_edges[m + 1])),
+        return {
+            "s_mid": s_mid,
+            "s_front": s_front,
+            "p_front": p1.copy(),
+            "hit_frontier": hit_frontier,
             "Ax": Ax,
             "Ay": Ay,
             "b": b,
             "n_faces": n_faces,
             "verts": verts_padded,
-        })
+        }
+
+    poly_seq: list[dict] = []
+    for m in range(n_segs):
+        p0 = pos_edges[:, m].astype(np.float64).copy()
+        p1 = pos_edges[:, m + 1].astype(np.float64).copy()
+        seg_vec = p1 - p0
+        seg_len = float(np.hypot(seg_vec[0], seg_vec[1]))
+        if seg_len > 1e-6:
+            tx, ty = seg_vec[0] / seg_len, seg_vec[1] / seg_len
+        else:
+            d0 = dpos_edges[:, m]
+            dn = float(np.hypot(d0[0], d0[1])) + 1e-12
+            tx, ty = float(d0[0] / dn), float(d0[1] / dn)
+        nx, ny = -ty, tx
+
+        # Nudge station endpoints strictly laterally into confirmed FREE space if blocked
+        p0, free0 = _nudge_point_laterally_to_free(p0, nx, ny, occ_grid, max_lat, pad_total)
+        p1, free1 = _nudge_point_laterally_to_free(p1, nx, ny, occ_grid, max_lat, pad_total)
+
+        hit_frontier_m = False
+        s_front_m = float(s_edges[m + 1])
+
+        if free0:
+            if not free1:
+                hit_frontier_m = True
+                dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+                n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
+                ts = np.linspace(0.0, 1.0, n_chk)
+                mx = p0[0] + ts * (p1[0] - p0[0])
+                my = p0[1] + ts * (p1[1] - p0[1])
+                ok = occ_grid.is_free(mx, my)
+                if not np.all(ok):
+                    first_bad = int(np.argmax(~ok))
+                    last_good = max(0, first_bad - 1)
+                    p1 = np.array([mx[last_good], my[last_good]], dtype=np.float64)
+                    s_front_m = float(s_edges[m] + ts[last_good] * (s_edges[m + 1] - s_edges[m]))
+        elif free1:
+            dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+            n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
+            ts = np.linspace(0.0, 1.0, n_chk)
+            mx = p0[0] + ts * (p1[0] - p0[0])
+            my = p0[1] + ts * (p1[1] - p0[1])
+            ok = occ_grid.is_free(mx, my)
+            first_good = int(np.argmax(ok))
+            p0 = np.array([mx[first_good], my[first_good]], dtype=np.float64)
+        else:
+            if poly_seq:
+                poly_seq[-1]["hit_frontier"] = True
+                break
+            continue
+
+        s_mid_m = float(0.5 * (s_edges[m] + s_front_m))
+        poly = _build_free_poly(p0, p1, tx, ty, s_mid_m, s_front_m, hit_frontier_m, allow_degenerate=False)
+        if poly is None:
+            if poly_seq:
+                poly_seq[-1]["hit_frontier"] = True
+                break
+            continue
+
+        poly_seq.append(poly)
+        if hit_frontier_m:
+            break
+
+    # Guarantee at least 1 FREE polygon around vehicle pose (or spline start) to avoid empty list
+    if not poly_seq:
+        if fallback_pose is not None:
+            fb_x, fb_y, fb_psi = float(fallback_pose[0]), float(fallback_pose[1]), float(fallback_pose[2])
+            tx_fb, ty_fb = float(np.cos(fb_psi)), float(np.sin(fb_psi))
+            p_fb = np.array([fb_x, fb_y], dtype=np.float64)
+        else:
+            p_fb = pos_edges[:, 0].astype(np.float64).copy()
+            d0 = dpos_edges[:, 0]
+            dn = float(np.hypot(d0[0], d0[1])) + 1e-12
+            tx_fb, ty_fb = float(d0[0] / dn), float(d0[1] / dn)
+        nx_fb, ny_fb = -ty_fb, tx_fb
+        p_fb, _ = _nudge_point_laterally_to_free(p_fb, nx_fb, ny_fb, occ_grid, max_lat, pad_total)
+        fb_poly = _build_free_poly(
+            p_fb, p_fb, tx_fb, ty_fb, s0_all, s0_all, hit_frontier=True, allow_degenerate=True
+        )
+        poly_seq.append(fb_poly)
 
     return poly_seq
+
+
+def estimate_free_frontier_along_bspline(
+    ctrl_pts: np.ndarray,
+    s_start_loc: float,
+    s_end_loc: float,
+    occ_grid: OccupancyGrid,
+    cfg: SimConfig,
+) -> tuple[float, np.ndarray, bool]:
+    """
+    Lightweight FREE-only frontier estimator along `ctrl_pts` (used by non-polygon SFC modes)
+    matching `extract_spline_indexed_polygon_sfcs` lateral FREE nudging.
+    Returns `(s_front_loc, p_front_xy, hit_frontier)`.
+    """
+    L_loc = cfg.bspline_active_length
+    s0_all = float(np.clip(s_start_loc, 0.0, L_loc))
+    s1_all = float(np.clip(s_end_loc, s0_all + 0.5, L_loc))
+    ds_station = max(1.0, float(cfg.sfc_station_ds))
+    n_segs = max(1, int(np.ceil((s1_all - s0_all) / ds_station)))
+    s_edges = np.linspace(s0_all, s1_all, n_segs + 1)
+    pos_edges, dpos_edges, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_edges / cfg.bspline_ctrl_ds)
+
+    half_cell = 0.5 * occ_grid.res
+    pad_total = cfg.circle_radius + cfg.wall_hard_pad
+    max_lat = float(cfg.sfc_max_lat)
+
+    last_s = s0_all
+    last_p = pos_edges[:, 0].astype(np.float64).copy()
+    found_any = False
+
+    for m in range(n_segs):
+        p0 = pos_edges[:, m].astype(np.float64).copy()
+        p1 = pos_edges[:, m + 1].astype(np.float64).copy()
+        seg_vec = p1 - p0
+        seg_len = float(np.hypot(seg_vec[0], seg_vec[1]))
+        if seg_len > 1e-6:
+            tx, ty = seg_vec[0] / seg_len, seg_vec[1] / seg_len
+        else:
+            d0 = dpos_edges[:, m]
+            dn = float(np.hypot(d0[0], d0[1])) + 1e-12
+            tx, ty = float(d0[0] / dn), float(d0[1] / dn)
+        nx, ny = -ty, tx
+
+        p0, free0 = _nudge_point_laterally_to_free(p0, nx, ny, occ_grid, max_lat, pad_total)
+        p1, free1 = _nudge_point_laterally_to_free(p1, nx, ny, occ_grid, max_lat, pad_total)
+
+        if free0 and free1:
+            found_any = True
+            last_s = float(s_edges[m + 1])
+            last_p = p1
+        elif free0 and not free1:
+            dist01 = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+            n_chk = max(2, int(np.ceil(dist01 / half_cell)) + 1)
+            ts = np.linspace(0.0, 1.0, n_chk)
+            mx = p0[0] + ts * (p1[0] - p0[0])
+            my = p0[1] + ts * (p1[1] - p0[1])
+            ok = occ_grid.is_free(mx, my)
+            last_good = max(0, int(np.argmax(~ok)) - 1) if not np.all(ok) else len(ts) - 1
+            last_s = float(s_edges[m] + ts[last_good] * (s_edges[m + 1] - s_edges[m]))
+            last_p = np.array([mx[last_good], my[last_good]], dtype=np.float64)
+            return last_s, last_p, True
+        elif free1:
+            found_any = True
+            last_s = float(s_edges[m + 1])
+            last_p = p1
+        elif found_any:
+            return last_s, last_p, True
+
+    return last_s, last_p, not found_any
 
 
 def assign_knots_to_sfcs(
@@ -1985,7 +2022,8 @@ def assign_knots_to_sfcs(
     """
     Assigns each knot seed `(seed_xy[k], seed_s[k])` to the best-fitting convex polygon
     from the shared spline-indexed sequence `poly_seq` (maximizing minimum inset face
-    margin among nearby stations).
+    margin among nearby stations). Knots seeded beyond the confirmed FREE boundary
+    clamp cleanly to the forward end of `poly_seq`.
     """
     N = seed_xy.shape[0]
     K_max = int(cfg.sfc_k_max)
@@ -1998,14 +2036,22 @@ def assign_knots_to_sfcs(
         return sfc_Ax, sfc_Ay, sfc_b, sfc_corners
 
     s_mids = np.array([p["s_mid"] for p in poly_seq], dtype=np.float64)
+    last_s_front = float(poly_seq[-1].get("s_front", s_mids[-1]))
     win_s = max(15.0, 2.5 * float(cfg.sfc_station_ds))
 
     for k in range(N):
         px, py = float(seed_xy[k, 0]), float(seed_xy[k, 1])
         sk = float(seed_s[k])
-        cand_idx = np.nonzero(np.abs(s_mids - sk) <= win_s)[0]
-        if cand_idx.size == 0:
-            cand_idx = np.arange(len(poly_seq))
+        if sk >= last_s_front:
+            # Clamp knots seeded beyond the FREE boundary to the forward-most FREE polygon(s)
+            lo_idx = max(0, len(poly_seq) - 2)
+            cand_idx = np.arange(lo_idx, len(poly_seq))
+        elif sk <= s_mids[0] - win_s:
+            cand_idx = np.array([0])
+        else:
+            cand_idx = np.nonzero(np.abs(s_mids - sk) <= win_s)[0]
+            if cand_idx.size == 0:
+                cand_idx = np.array([len(poly_seq) - 1 if sk > s_mids[-1] else 0])
 
         best_key = None
         best_idx = int(cand_idx[0])
@@ -2030,82 +2076,6 @@ def assign_knots_to_sfcs(
         sfc_corners[k] = chosen["verts"]
 
     return sfc_Ax, sfc_Ay, sfc_b, sfc_corners
-
-
-def compute_kamm_vcap(
-    ctrl_pts: np.ndarray,
-    theta_loc0: float,
-    theta_frontier_loc: float,
-    cfg: SimConfig,
-) -> tuple[np.ndarray, float]:
-    """
-    Computes the 1D Kamm-aware backward-integrated safe speed envelope v_cap(theta)
-    over the local B-spline window [0, L_loc] and returns:
-      - vcap_ctrl: (vcap_n_knots,) control points of the 1D uniform cubic B-spline
-      - vcap_0:    float safe speed cap evaluated at `theta_loc0`
-    """
-    L_loc = cfg.bspline_active_length
-    ds_ctrl = cfg.bspline_ctrl_ds
-    M_v = cfg.vcap_n_knots
-    ds_vcap = L_loc / float(M_v - 3)
-
-    # Dense 1D grid over [0, L_loc]
-    ds_grid = 0.5
-    n_grid = int(np.ceil(L_loc / ds_grid)) + 1
-    s_grid = np.linspace(0.0, L_loc, n_grid)
-    u_grid = s_grid / ds_ctrl
-
-    _, dpos, ddpos = eval_uniform_cubic_bspline_2d(ctrl_pts, u_grid)
-    # Derivatives w.r.t. u -> scale by ds_ctrl cancels in kappa!
-    dx, dy = dpos[0], dpos[1]
-    ddx, ddy = ddpos[0], ddpos[1]
-    speed_u = np.hypot(dx, dy)
-    kappa = np.abs(dx * ddy - dy * ddx) / (speed_u ** 3 + 1e-12)
-
-    a_fric_safe = cfg.a_fric_safe
-    a_brake_safe = cfg.a_brake_safe
-
-    # 1. Lateral grip speed cap
-    v_env = np.minimum(cfg.max_speed, np.sqrt(a_fric_safe / (kappa + 1e-9)))
-
-    # 2. Anchor at frontier (shifted by ds_vcap so Schoenberg B-spline is strictly 0 at frontier - front_reach)
-    s_stop = theta_frontier_loc - cfg.front_reach - ds_vcap
-    if s_stop <= L_loc:
-        v_env[s_grid >= max(0.0, s_stop)] = 0.0
-    else:
-        # Frontier is beyond L_loc: cap endpoint by stopping speed from s_stop
-        v_end = float(np.sqrt(max(0.0, 2.0 * a_brake_safe * (s_stop - L_loc))))
-        v_env[-1] = min(v_env[-1], v_end)
-
-    # 3. Backward-integrate Kamm-limited braking
-    a_fric_sq = a_fric_safe * a_fric_safe
-    for i in range(n_grid - 2, -1, -1):
-        ds_i = s_grid[i + 1] - s_grid[i]
-        v_next = v_env[i + 1]
-        a_lat = v_next * v_next * kappa[i]
-        a_br_avail = min(a_brake_safe, float(np.sqrt(max(0.0, a_fric_sq - a_lat * a_lat))))
-        v_prev_max = float(np.sqrt(v_next * v_next + 2.0 * a_br_avail * ds_i))
-        if v_prev_max < v_env[i]:
-            v_env[i] = v_prev_max
-
-    # 4. Derate / shift by failsafe latency t_delay = N_failsafe * dt
-    t_delay = cfg.t_delay
-    if t_delay > 1e-9:
-        v_del = v_env.copy()
-        for _ in range(3):
-            s_look = np.clip(s_grid + v_del * t_delay, 0.0, L_loc)
-            v_look = np.interp(s_look, s_grid, v_env)
-            v_del = np.minimum(v_del, v_look)
-        v_env = v_del
-
-    # 5. Sample Schoenberg control points (control point j peaks at u_v = j - 1)
-    s_ctrl_v = np.clip((np.arange(M_v, dtype=np.float64) - 1.0) * ds_vcap, 0.0, L_loc)
-    vcap_ctrl = np.interp(s_ctrl_v, s_grid, v_env)
-    vcap_ctrl = np.clip(vcap_ctrl, 0.0, cfg.max_speed)
-
-    u_v0 = theta_loc0 / ds_vcap
-    vcap_0 = float(eval_uniform_cubic_bspline_1d(vcap_ctrl, u_v0))
-    return vcap_ctrl, vcap_0
 
 
 def estimate_visibility_gradient(
