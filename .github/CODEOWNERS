@@ -1,0 +1,10 @@
+# Default owner for all files in this repository
+* @ericl16384
+
+# Security-sensitive agent, editor, and GitHub configuration
+/AGENTS.md @ericl16384
+/.agents/ @ericl16384
+/.agent/ @ericl16384
+/.github/ @ericl16384
+/.vscode/ @ericl16384
+
