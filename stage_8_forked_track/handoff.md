@@ -16,12 +16,13 @@ world.py           -> Multi-branch track generators, contourpy SDF wall union, L
 mpc.py             -> Zero-rebuild CasADi/IPOPT KinematicMPCC + contingency braking tail + failsafe
 [planner.py]       -> PLANNED in Stage 9 (Dual D* Lite, inflated mask, spline fit, SFCs)
 sim.py             -> Single-car and multi-car live/offline simulation loops & event logging
-viz_components.py  -> Reusable artists (multi-polyline walls & branches), grid replayer, TimelineScrubber
-visualize.py       -> Matplotlib single-car and Overlay comparison dashboards, CLI entry point
-visualize_web.py   -> Localhost HTML5 Canvas single-car and Overlay comparison dashboards, CLI entry point
+viz_common.py      -> Shared backend-agnostic viz core (CLI/session, PlaybackState, HUD/summaries, telemetry/overlays)
+viz_components.py  -> Matplotlib-specific artists (multi-polyline walls & branches), TimelineScrubber
+visualize.py       -> Thin Matplotlib single-car and Overlay comparison backend, CLI entry point
+visualize_web.py   -> Thin localhost HTML5 Canvas single-car and Overlay comparison backend, CLI entry point
 ```
 
-Active chain: `config.py` → `world.py` / `save_load.py` / `mpc.py` → `sim.py` → `viz_components.py` / `visualize.py` / `visualize_web.py`.  
+Active chain: `config.py` → `world.py` / `save_load.py` / `mpc.py` → `sim.py` → `viz_common.py` → `viz_components.py` / `visualize.py` / `visualize_web.py`.  
 Stage 9 inserts `planner.py` between `world.py` / `save_load.py` / `mpc.py` and `sim.py`.
 
 ### Stage 8 Upgrades Since Stage 7
