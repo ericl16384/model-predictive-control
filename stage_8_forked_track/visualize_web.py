@@ -640,7 +640,7 @@ class _WebVizSession:
 
             foc_ready = readys[foc]
             f = max(0, min(int(frame), max(0, foc_ready - 1)))
-            t_start = 0 if trail_steps is None else max(0, f - int(trail_steps))
+            t_start = 0 if trail_steps is None else max(0, f - max(0, int(trail_steps)))
             unready_flags = [not (foc_ready > 0 and f < readys[i]) for i in range(self.n_cars)]
             t_now = float(self.t_alls[foc][f]) if foc_ready > 0 else 0.0
             hud = _format_comparison_hud(
@@ -2095,7 +2095,7 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
 
   // Timeline scrubbing across all 4 telemetry canvases
-  const scrub = { active: false, wasPaused: false };
+  const scrub = { active: false, wasPaused: false, key: null };
   function scrubFromEvent(key, ev) {
     const box = telPlotBoxes[key];
     if (!box || !initData || !lastFrameData) return;
@@ -2114,19 +2114,22 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (ev.button !== 0) return;
       scrub.active = true;
       scrub.wasPaused = play.paused;
+      scrub.key = key;
       play.paused = true;
       scrubFromEvent(key, ev);
     });
-    window.addEventListener("mousemove", (ev) => {
-      if (!scrub.active) return;
-      scrubFromEvent(key, ev);
-    });
-    window.addEventListener("mouseup", () => {
-      if (!scrub.active) return;
-      scrub.active = false;
-      play.paused = scrub.wasPaused;
-    });
   }
+  window.addEventListener("mousemove", (ev) => {
+    if (!scrub.active || !scrub.key) return;
+    scrubFromEvent(scrub.key, ev);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!scrub.active) return;
+    scrub.active = false;
+    scrub.key = null;
+    play.paused = scrub.wasPaused;
+    fetchFrame(true);
+  });
 
   // Keyboard controls matching visualize.py
   window.addEventListener("keydown", (ev) => {
@@ -2203,6 +2206,23 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
 """
 
 
+def _parse_int_param(
+    qs: dict[str, list[str]],
+    name: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+) -> int:
+    raw = qs.get(name, [str(default)])[0]
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Query parameter '{name}' must be an integer, got {raw!r}.") from exc
+    if min_value is not None and val < min_value:
+        raise ValueError(f"Query parameter '{name}' must be >= {min_value}, got {val}.")
+    return val
+
+
 def _make_handler(session: _WebVizSession):
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -2216,6 +2236,10 @@ def _make_handler(session: _WebVizSession):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_bad_request(self, message: str) -> None:
+            body = json.dumps({"error": message}).encode("utf-8")
+            self._send_bytes(body, "application/json", status=HTTPStatus.BAD_REQUEST)
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
@@ -2227,15 +2251,27 @@ def _make_handler(session: _WebVizSession):
                 self._send_bytes(payload, "application/json")
                 return
             if parsed.path == "/api/telemetry":
-                focus = int(qs.get("focus", ["0"])[0])
+                try:
+                    focus = _parse_int_param(qs, "focus", 0)
+                except ValueError as exc:
+                    self._send_bad_request(str(exc))
+                    return
                 payload = json.dumps(session.get_telemetry_payload(focus=focus)).encode("utf-8")
                 self._send_bytes(payload, "application/json")
                 return
             if parsed.path == "/api/frame":
-                frame = int(qs.get("frame", ["0"])[0])
-                focus = int(qs.get("focus", ["0"])[0])
-                trail_raw = qs.get("trail", ["all"])[0]
-                trail_steps = None if trail_raw in ("all", "") else int(trail_raw)
+                try:
+                    frame = _parse_int_param(qs, "frame", 0)
+                    focus = _parse_int_param(qs, "focus", 0)
+                    trail_raw = qs.get("trail", ["all"])[0]
+                    trail_steps = (
+                        None
+                        if trail_raw in ("all", "")
+                        else _parse_int_param(qs, "trail", 0, min_value=0)
+                    )
+                except ValueError as exc:
+                    self._send_bad_request(str(exc))
+                    return
                 view_mode = qs.get("view", ["overlay"])[0]
                 hue_mode = qs.get("hue", ["0"])[0] == "1"
                 paused = qs.get("paused", ["0"])[0] == "1"
