@@ -6,9 +6,11 @@
 ## TODO Tracking
 - Do **not** put `TODO` comments in source code.
 - Record all `TODO` items in the `## TODO` section of `README.md` instead.
+- When removing support for legacy features, record the removal in the `## TODO` section of `README.md`.
 
 ## Documentation & Stage Handoffs
-- Keep actual current implementation details in `README.md`.
+- Use `README.md` as the baseline ground truth for the project: add TODOs, plan solving immediate (currently active) TODOs, and accurately document the current implementation.
+- Whenever implementing a feature, fix, or TODO, **always update `README.md` before editing code, and update it again after writing the code** so `README.md` always maintains perfect parity with the current project status.
 - Keep future ideas and brainstorming in `brainstorming.md`.
 - When completing a stage and handing off to the next, suggest writing a local `README.md` inside the finished stage folder to consolidate an accurate representation of that stage's implementation, including both implementation details and the updates/upgrades implemented since the previous stage.
 
