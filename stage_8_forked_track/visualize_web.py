@@ -298,7 +298,6 @@ class _WebVizSession:
                     "ts": _arr_to_list(tel.ts, 3),
                     "v": _arr_to_list(tel.v, 3),
                     "v_theta": _arr_to_list(tel.v_theta, 3),
-                    "vcap_0": _arr_to_list(tel.vcap_0, 3),
                     "a_brake": _xy_to_lists(*tel.a_brake, 3),
                     "a_accel": _xy_to_lists(*tel.a_accel, 3),
                     "a_other": _xy_to_lists(*tel.a_other, 3),
@@ -1607,18 +1606,16 @@ _DASHBOARD_HTML = r"""<!DOCTYPE html>
         ymin: -0.5, ymax: c0.max_speed * 1.10, ylabel: "Vel [m/s]", showXAxis: false,
         hlines: [{ y: c0.max_speed, color: "red", lw: 0.5 * lwS, dash: [2, 2] }],
         legend: {
-          align: "lower-right", ncol: 3, fontSize: 8.6,
+          align: "lower-right", ncol: 2, fontSize: 8.6,
           items: [
             { kind: "line", color: "#1f77b4", lw: 1.2, label: "v" },
             { kind: "line", color: "#ff7f0e", lw: 1.0, dash: [4, 2], label: "v_theta" },
-            { kind: "line", color: "#b22222", lw: 1.0, dash: [4, 2, 1, 2], label: "v_cap(0)" },
           ],
         },
         drawBody: (ctx, xFn, yFn) => {
           if (!td || td.empty) return;
           drawPolyline(ctx, td.ts, td.v, xFn, yFn, { color: "#1f77b4", lw: 0.85 * lwS });
           drawPolyline(ctx, td.ts, td.v_theta, xFn, yFn, { color: "#ff7f0e", lw: 0.7 * lwS, dash: [4, 2] });
-          drawPolyline(ctx, td.ts, td.vcap_0, xFn, yFn, { color: "#b22222", lw: 0.75 * lwS, dash: [5, 2, 1.5, 2] });
         },
       });
 

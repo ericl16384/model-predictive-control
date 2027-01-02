@@ -26,6 +26,7 @@ from typing import Callable
 import numpy as np
 
 from config import (
+    COMPARISON_PRESETS,
     DEFAULT_CAR_COLORS,
     CarConfig,
     SimConfig,
@@ -210,7 +211,6 @@ def read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: in
             "lidar_ranges": source.lidar_ranges,
             "lidar_hits": source.lidar_hits,
             "mapped_free_area": source.mapped_free_area,
-            "vcap_0": getattr(source, "vcap_0", np.full_like(solve_ms, cfg.max_speed)),
             "g_vis": getattr(source, "g_vis", np.zeros((len(solve_ms), 2))),
             "bspline_ctrl": getattr(source, "bspline_ctrl", None),
             "sfc_corners": getattr(source, "sfc_corners", None),
@@ -242,7 +242,6 @@ def read_source_arrays(source: dict | LiveSimBuffer, cfg: SimConfig, n_total: in
         "lidar_ranges": source["lidar_ranges"],
         "lidar_hits": source["lidar_hits"],
         "mapped_free_area": source["mapped_free_area"],
-        "vcap_0": source.get("vcap_0", np.full_like(solve_ms, cfg.max_speed)),
         "g_vis": source.get("g_vis", np.zeros((len(solve_ms), 2))),
         "bspline_ctrl": source.get("bspline_ctrl", None),
         "sfc_corners": source.get("sfc_corners", None),
@@ -633,7 +632,6 @@ class SingleTelemetryData:
     ts: np.ndarray
     v: np.ndarray
     v_theta: np.ndarray
-    vcap_0: np.ndarray
     a_brake: tuple[np.ndarray, np.ndarray]
     a_accel: tuple[np.ndarray, np.ndarray]
     a_other: tuple[np.ndarray, np.ndarray]
@@ -679,7 +677,6 @@ def prepare_single_telemetry(
         ts=ts,
         v=vs,
         v_theta=data["v_theta"][:n_ready],
-        vcap_0=data["vcap_0"][:n_ready],
         a_brake=a_brake,
         a_accel=a_accel,
         a_other=a_other,
@@ -834,7 +831,7 @@ def format_single_hud(
         + data["other_ms"][frame]
     )
     return (
-        f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{data['vcap_0'][frame]:4.1f} m/s | {dist_str} | "
+        f"t = {t_now:4.1f} s | v = {v:4.1f} m/s | {dist_str} | "
         f"front = {data['d_visible'][frame]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}\n"
         f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {data['min_clearance'][frame]:+5.2f} m | "
         f"free = {data['mapped_free_area'][frame]:5.0f} m² | mode = {fs_label} | "
@@ -1206,8 +1203,8 @@ def build_base_arg_parser(description: str) -> argparse.ArgumentParser:
     parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
     parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "sfc_poly", "sfc_algo", "smooth", "wall", "vis", "tail", "cubic_cushion"], default=None, help="Run a live multi-car A/B comparison preset")
-    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
+    parser.add_argument("--compare-preset", choices=list(COMPARISON_PRESETS), default=None, help="Run a live multi-car A/B comparison preset")
+    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=No Cushion,w_wall=0'")
     parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
     parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
     parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")

@@ -20,6 +20,7 @@
 - Work on a dedicated feature branch; never commit or push directly to `main`.
 - Follow all repository rules in `AGENTS.md`, including updating `README.md` before/after code edits and recording TODOs only under `## TODO` in `README.md` (never as inline `TODO` comments in code).
 - Open a pull request against `main` with a clear summary of changes, tests/checks run, and any open follow-ups.
+- **Manual verification commands in PR descriptions:** When creating a pull request, always include relevant, runnable terminal command(s) that let the reviewer manually verify the specific change or bug fix (for example, for an obstacle-stalling fix, include a command that starts the car slightly upstream of the affected obstacle so the reviewer can directly watch it pass).
 - Never merge the PR (not even fast-forward), never enable auto-merge, and never push to `main`.
 
 ### Local Agent Role (VS Code Local Review)

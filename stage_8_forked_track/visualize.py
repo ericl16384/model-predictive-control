@@ -193,7 +193,6 @@ def animate_results(
     ax_v = fig.add_subplot(gs_right[0])
     (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=0.75 * lw_scale, label="v")
     (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=0.6 * lw_scale, label="v_theta")
-    (vcap_line,) = ax_v.plot([], [], color="#b22222", ls="-.", lw=0.65 * lw_scale, label="v_cap(0)")
     ax_v.axhline(cfg.max_speed, color="red", ls=":", lw=0.5 * lw_scale)
     cursor_v = ax_v.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_v.set_xlim(0.0, t_end)
@@ -201,7 +200,7 @@ def animate_results(
     ax_v.set_ylabel("Vel [m/s]")
     ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
-    ax_v.legend(loc="lower right", fontsize=7.2, ncol=3)
+    ax_v.legend(loc="lower right", fontsize=7.2, ncol=2)
 
     ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
     (a_other_line,) = ax_a.plot([], [], color="#ff7f0e", lw=0.8 * lw_scale, zorder=3.0, label="a: other")
@@ -296,7 +295,7 @@ def animate_results(
     all_artists = [
         hud_text,
         *map_artists,
-        v_line, vt_line, vcap_line, cursor_v,
+        v_line, vt_line, cursor_v,
         power_line, a_other_line, a_accel_line, a_brake_line, cursor_a,
         steer_line, cursor_delta,
         bar_solve, bar_lidar, bar_grid, bar_planner, bar_other, dt_cap_line, cursor_prof, prof_legend,
@@ -376,7 +375,6 @@ def animate_results(
             assert tel is not None
             v_line.set_data(tel.ts, tel.v)
             vt_line.set_data(tel.ts, tel.v_theta)
-            vcap_line.set_data(tel.ts, tel.vcap_0)
 
             a_brake_line.set_data(*tel.a_brake)
             a_accel_line.set_data(*tel.a_accel)
