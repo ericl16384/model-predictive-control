@@ -1,11 +1,11 @@
 """
-Stage 7 Visualization: Live-Streaming & Playback 2D Track + Pure-Greyscale Log-Odds
-Occupancy Grid + Spline-Indexed Convex Polygon SFCs (horizon & fainter contingency tail) +
-Local Min-Curvature B-Spline + Active Perception Visibility Gradient + Current LiDAR Hits +
-3-Circle Footprint + Color-Coded MPCC Horizon, 4-Panel Telemetry (Velocity + v_cap(theta_0),
-Color-Coded Acceleration, Steering, Compute-Time Profiler), optional Kamm's Circle, and
-Multi-Car Side-by-Side Comparison (Overlay & deprecated Tiled modes).
-Depends on `config.py`, `world.py`, `sim.py`, `save_load.py`, and `viz_components.py`.
+Stage 8 Matplotlib Visualization Backend: thin Matplotlib renderer on top of
+`viz_common.py` and `viz_components.py`.
+
+Renders live-streaming and playback single-car and multi-car comparison dashboards
+(2D track + pure-greyscale occupancy grid + convex polygon SFCs + local B-spline +
+active-perception visibility gradient + LiDAR hits + 3-circle footprint + MPCC horizon
++ contingency tail + 4-panel telemetry + optional Kamm's Circle).
 """
 
 import argparse
@@ -19,92 +19,30 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Rectangle
 from matplotlib.widgets import Button
 
-from config import (
-    CarConfig,
-    SimConfig,
-    VisualConfig,
-    WorldConfig,
-    make_comparison_cars,
-    parse_car_spec,
+from config import VisualConfig
+from save_load import LiveSimBuffer
+from viz_common import (
+    VizSession,
+    build_base_arg_parser,
+    compute_optimal_grid as _compute_optimal_grid,
+    format_comparison_hud as _format_comparison_hud,
+    format_single_hud,
+    format_waiting_hud,
+    prepare_compare_telemetry,
+    prepare_kamm_frame,
+    prepare_single_telemetry,
+    print_comparison_summary as _print_comparison_summary,
+    run_visualizer_cli,
 )
-from save_load import LiveSimBuffer, load_checkpoint
-from sim import start_live_simulation, start_multi_live_simulation
-from world import track_wall_points
 from viz_components import (
-    FAILSAFE_LABELS,
-    KAMM_TRAIL_STEPS,
     CarTrajectoryArtists,
     MapContextArtists,
-    OccupancyGridReplayer,
     TimelineScrubber,
     _SafeTextBox,
-    build_masked_segments as _build_masked_segments,
-    car_hue_shades,
-    car_polygon_points,
-    checkpoint_to_source_dict as _checkpoint_to_source_dict,
-    compute_optimal_grid as _compute_optimal_grid,
-    dedup_sfc_polygons as _dedup_sfc_polygons,
-    extract_source_meta,
-    read_source_arrays as _read_source_arrays,
-    resolve_car_identities,
     setup_blitted_animation,
     show_with_sigint,
-    split_accel_by_limit as _split_accel_by_limit,
-    split_horizon_by_limit as _split_horizon_by_limit,
     stacked_bar_verts as _stacked_bar_verts,
 )
-
-
-def _format_comparison_hud(
-    datas: list[dict],
-    readys: list[int],
-    unready_flags: list[bool],
-    car_names: list[str],
-    track_lens: list[float],
-    periodics: list[bool],
-    t_now: float,
-    foc: int,
-    frame_view: int,
-    all_done: bool,
-    n_totals: list[int],
-    paused: bool,
-) -> str:
-    n_cars = len(datas)
-    gen_tag = "" if all_done else f" | LIVE {min(readys)}/{max(n_totals)}"
-    if paused:
-        gen_tag += " [PAUSED]"
-    if readys[foc] > 0:
-        df = datas[foc]
-        v_f = float(df["states"][frame_view, 3])
-        clr_f = float(df["min_clearance"][frame_view])
-        fs_f = FAILSAFE_LABELS[int(df["failsafe_mode"][frame_view])]
-        tot_f = float(
-            df["solve_ms"][frame_view] + df["lidar_ms"][frame_view]
-            + df["grid_ms"][frame_view] + df["planner_ms"][frame_view] + df["other_ms"][frame_view]
-        )
-        line1 = (
-            f"t={t_now:4.1f}s | FOCUS [{foc + 1}/{n_cars}]: {car_names[foc]} | "
-            f"v={v_f:4.1f} m/s | clr={clr_f:+5.2f} m | mode={fs_f} | "
-            f"tick={tot_f:4.1f}ms (mpc {df['solve_ms'][frame_view]:4.1f}){gen_tag}"
-        )
-    else:
-        line1 = f"t={t_now:4.1f}s | FOCUS [{foc + 1}/{n_cars}]: {car_names[foc]} (waiting...){gen_tag}"
-
-    strip_parts = []
-    for i in range(n_cars):
-        if not unready_flags[i]:
-            di = datas[i]
-            lap_i = di["progress"][frame_view] / track_lens[i] if periodics[i] else di["progress"][frame_view]
-            unit = "lap" if periodics[i] else "m"
-            strip_parts.append(
-                f"[{i + 1}] {car_names[i]}: v={di['states'][frame_view, 3]:4.1f} "
-                f"{unit}={lap_i:4.2f} clr={di['min_clearance'][frame_view]:+4.2f} "
-                f"mpc={di['solve_ms'][frame_view]:4.0f}ms"
-            )
-        else:
-            strip_parts.append(f"[{i + 1}] {car_names[i]}: pending ({readys[i]}/{frame_view + 1})")
-    car_rows = ["  |  ".join(strip_parts[j : j + 2]) for j in range(0, len(strip_parts), 2)]
-    return "\n".join([line1, *car_rows])
 
 
 def animate_results(
@@ -113,32 +51,32 @@ def animate_results(
     match_car_color: bool | None = None,
     visual: VisualConfig | None = None,
 ) -> FuncAnimation:
-    meta = extract_source_meta(source)
-    is_live = meta.is_live
-    cfg = meta.cfg
-    track = meta.track
-    periodic = meta.periodic
-    track_len = meta.track_length
-    n_total = meta.n_total
-    t_all = meta.time
-    init_pose = meta.init_pose
-
-    vis_cfg = visual if visual is not None else cfg.visual_config()
-    show_kamm = vis_cfg.show_kamm_circle if show_kamm_circle is None else bool(show_kamm_circle)
-    lw_scale = max(0.1, float(vis_cfg.graph_line_width))
-    shades = car_hue_shades(cfg.car_color)
-    hue_state = {"enabled": vis_cfg.match_path_color_to_car if match_car_color is None else bool(match_car_color)}
+    session = VizSession(
+        [source],
+        mode="single",
+        visual=visual,
+        show_kamm_circle=show_kamm_circle,
+        match_car_color=match_car_color,
+    )
+    cfg = session.cfgs[0]
+    track = session.tracks[0]
+    periodic = session.periodics[0]
+    track_len = session.track_lens[0]
+    n_total = session.n_totals[0]
+    t_all = session.t_alls[0]
+    init_pose = session.init_poses[0]
+    vis_cfg = session.visual
+    show_kamm = session.show_kamm
+    lw_scale = session.lw_scale
+    shades = session.shades_list[0]
+    replayer = session.replayers[0]
+    u_bspline_plot = session.u_bspline_lists[0]
 
     a_fric = cfg.mu * cfg.g
-    max_steer_deg = np.rad2deg(cfg.max_steer)
-    u_bspline_plot = np.linspace(0.0, float(cfg.bspline_n_ctrl - 3), 120)
-
-    replayer = OccupancyGridReplayer(cfg, track, init_pose)
+    max_steer_deg = float(np.rad2deg(cfg.max_steer))
 
     fig = plt.figure(figsize=(14.5, 8.6), layout="constrained")
-    fig.canvas.manager.set_window_title(
-        f"Stage 8: Zero-Rebuild MPCC + SFCs + Active Perception ({cfg.track_type})"
-    )
+    fig.canvas.manager.set_window_title(session.title)
     gs = GridSpec(1, 2, width_ratios=[1.65, 1.0], figure=fig)
 
     if show_kamm:
@@ -207,10 +145,8 @@ def animate_results(
         create_split_lines=True,
     )
 
-    all_walls = track_wall_points(track)
-    margin = 3.5
-    ax_map.set_xlim(all_walls[:, 0].min() - margin, all_walls[:, 0].max() + margin)
-    ax_map.set_ylim(all_walls[:, 1].min() - margin, all_walls[:, 1].max() + margin)
+    ax_map.set_xlim(*session.xlim)
+    ax_map.set_ylim(*session.ylim)
     ax_map.set_aspect("equal", adjustable="box")
     if show_kamm:
         ax_map.set_anchor("N")
@@ -252,12 +188,11 @@ def animate_results(
 
     # Right column: 4 stacked telemetry plots
     gs_right = gs[0, 1].subgridspec(4, 1, height_ratios=[1.0, 1.0, 0.9, 0.95])
-    t_end = max(cfg.dt, n_total * cfg.dt)
+    t_end = session.max_t_end
 
     ax_v = fig.add_subplot(gs_right[0])
     (v_line,) = ax_v.plot([], [], color="#1f77b4", lw=0.75 * lw_scale, label="v")
     (vt_line,) = ax_v.plot([], [], color="#ff7f0e", ls="--", lw=0.6 * lw_scale, label="v_theta")
-    (vcap_line,) = ax_v.plot([], [], color="#b22222", ls="-.", lw=0.65 * lw_scale, label="v_cap(0)")
     ax_v.axhline(cfg.max_speed, color="red", ls=":", lw=0.5 * lw_scale)
     cursor_v = ax_v.axvline(0, color="red", lw=0.6 * lw_scale)
     ax_v.set_xlim(0.0, t_end)
@@ -265,7 +200,7 @@ def animate_results(
     ax_v.set_ylabel("Vel [m/s]")
     ax_v.tick_params(labelbottom=False)
     ax_v.grid(True, alpha=0.3)
-    ax_v.legend(loc="lower right", fontsize=7.2, ncol=3)
+    ax_v.legend(loc="lower right", fontsize=7.2, ncol=2)
 
     ax_a = fig.add_subplot(gs_right[1], sharex=ax_v)
     (a_other_line,) = ax_a.plot([], [], color="#ff7f0e", lw=0.8 * lw_scale, zorder=3.0, label="a: other")
@@ -293,7 +228,7 @@ def animate_results(
     ax_delta.grid(True, alpha=0.3)
 
     ax_prof = fig.add_subplot(gs_right[3], sharex=ax_v)
-    dt_ms = cfg.dt * 1000.0
+    dt_ms = session.dt_ms_ref
     bar_width = cfg.dt
     bar_solve = PolyCollection([], facecolors="#1f77b4", edgecolors="none", snap=False, zorder=2.0, label="MPC")
     bar_lidar = PolyCollection([], facecolors="#ff7f0e", edgecolors="none", snap=False, zorder=2.1, label="LiDAR")
@@ -360,7 +295,7 @@ def animate_results(
     all_artists = [
         hud_text,
         *map_artists,
-        v_line, vt_line, vcap_line, cursor_v,
+        v_line, vt_line, cursor_v,
         power_line, a_other_line, a_accel_line, a_brake_line, cursor_a,
         steer_line, cursor_delta,
         bar_solve, bar_lidar, bar_grid, bar_planner, bar_other, dt_cap_line, cursor_prof, prof_legend,
@@ -374,11 +309,12 @@ def animate_results(
     fig.canvas.draw()
     fig.set_layout_engine("none")
 
-    play = {"frame": 0, "paused": False, "last_plotted": 0}
+    play = session.make_playback_state()
+    play["last_plotted"] = 0
     interrupted = {"flag": False}
 
     def apply_single_color_mode():
-        if hue_state["enabled"]:
+        if play.hue_mode:
             car_art.trail.set_color(shades["trail"])
             car_art.car_patch.set_facecolor(shades["body"])
             car_art.tail.set_color(shades["tail"])
@@ -398,31 +334,27 @@ def animate_results(
     apply_single_color_mode()
 
     def on_key(event):
-        n_ready = source.status()[0] if is_live else n_total
+        n_ready = session.ready_count(0)
         if event.key == " ":
-            play["paused"] = not play["paused"]
-        elif event.key == "right" and n_ready > 0:
-            play["frame"] = min(play["frame"] + 10, n_ready - 1)
-        elif event.key == "left" and n_ready > 0:
-            play["frame"] = max(play["frame"] - 10, 0)
+            play.toggle_pause()
+        elif event.key == "right":
+            play.step_frame(+10, n_ready)
+        elif event.key == "left":
+            play.step_frame(-10, n_ready)
         elif event.key == "c":
-            hue_state["enabled"] = not hue_state["enabled"]
+            play.toggle_hue_mode()
             apply_single_color_mode()
             fig.canvas.draw()
 
     def on_close(_event):
-        if is_live:
-            source.request_stop()
+        session.request_stop_all()
 
     def _resolve_scrub_frame(xdata: float) -> int | None:
-        n_ready = source.status()[0] if is_live else n_total
-        if n_ready <= 0:
-            return None
-        return int(np.clip(round(float(xdata) / cfg.dt), 0, n_ready - 1))
+        return play.resolve_scrub_frame(xdata, cfg.dt, session.ready_count(0))
 
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
-    scrubber = TimelineScrubber(fig, (ax_v, ax_a, ax_delta, ax_prof), play, _resolve_scrub_frame)
+    TimelineScrubber(fig, (ax_v, ax_a, ax_delta, ax_prof), play, _resolve_scrub_frame)
 
     def init():
         return all_artists_tuple
@@ -432,111 +364,75 @@ def animate_results(
             plt.close(fig)
             return all_artists_tuple
 
-        data = _read_source_arrays(source, cfg, n_total)
+        data = session.read_single()
         n_ready, done, err = data["n_ready"], data["done"], data["err"]
         if n_ready == 0:
-            hud_text.set_text(f"ERROR: {err}" if err else f"Generating step 0/{n_total}...")
+            hud_text.set_text(format_waiting_hud([err], [n_total]))
             return all_artists_tuple
 
-        states = data["states"]
-        controls = data["controls"]
-        a_lat = data["a_lat"]
-        solve_ms = data["solve_ms"]
-        lidar_ms = data["lidar_ms"]
-        grid_ms = data["grid_ms"]
-        planner_ms = data["planner_ms"]
-        other_ms = data["other_ms"]
-        vcap_0_arr = data["vcap_0"]
-
         if n_ready != play["last_plotted"]:
-            ts = t_all[:n_ready]
-            vs = states[:n_ready, 3]
-            a_long_arr = controls[:n_ready, 0]
-            a_lat_arr = a_lat[:n_ready]
+            tel = prepare_single_telemetry(data, t_all, cfg, n_ready, include_kamm=show_kamm)
+            assert tel is not None
+            v_line.set_data(tel.ts, tel.v)
+            vt_line.set_data(tel.ts, tel.v_theta)
 
-            v_line.set_data(ts, vs)
-            vt_line.set_data(ts, data["v_theta"][:n_ready])
-            vcap_line.set_data(ts, vcap_0_arr[:n_ready])
+            a_brake_line.set_data(*tel.a_brake)
+            a_accel_line.set_data(*tel.a_accel)
+            a_other_line.set_data(*tel.a_other)
+            power_line.set_data(tel.ts, tel.power)
 
-            (ab_x, ab_y), (aa_x, aa_y), (ao_x, ao_y) = _split_accel_by_limit(ts, a_long_arr, a_lat_arr, cfg)
-            a_brake_line.set_data(ab_x, ab_y)
-            a_accel_line.set_data(aa_x, aa_y)
-            a_other_line.set_data(ao_x, ao_y)
-            power_line.set_data(ts, np.minimum(cfg.max_accel, cfg.power_to_mass / (vs + 0.1)))
-
-            steer_line.set_data(ts, np.rad2deg(states[:n_ready, 4]))
+            steer_line.set_data(tel.ts, tel.steer_deg)
 
             y0 = np.zeros(n_ready, dtype=np.float64)
-            y1 = solve_ms[:n_ready]
-            y2 = y1 + lidar_ms[:n_ready]
-            y3 = y2 + grid_ms[:n_ready]
-            y4 = y3 + planner_ms[:n_ready]
-            y5 = y4 + other_ms[:n_ready]
-            bar_solve.set_verts(_stacked_bar_verts(ts, y0, y1, bar_width))
-            bar_lidar.set_verts(_stacked_bar_verts(ts, y1, y2, bar_width))
-            bar_grid.set_verts(_stacked_bar_verts(ts, y2, y3, bar_width))
-            bar_planner.set_verts(_stacked_bar_verts(ts, y3, y4, bar_width))
-            bar_other.set_verts(_stacked_bar_verts(ts, y4, y5, bar_width))
+            y1 = tel.solve_ms
+            y2 = y1 + tel.lidar_ms
+            y3 = y2 + tel.grid_ms
+            y4 = y3 + tel.planner_ms
+            y5 = y4 + tel.other_ms
+            bar_solve.set_verts(_stacked_bar_verts(tel.ts, y0, y1, bar_width))
+            bar_lidar.set_verts(_stacked_bar_verts(tel.ts, y1, y2, bar_width))
+            bar_grid.set_verts(_stacked_bar_verts(tel.ts, y2, y3, bar_width))
+            bar_planner.set_verts(_stacked_bar_verts(tel.ts, y3, y4, bar_width))
+            bar_other.set_verts(_stacked_bar_verts(tel.ts, y4, y5, bar_width))
 
-            peak_ms = float(np.max(y5)) if n_ready > 0 else 0.0
             cur_ymax = ax_prof.get_ylim()[1]
-            if peak_ms > 0.95 * cur_ymax:
-                ax_prof.set_ylim(0.0, max(dt_ms * 1.15, peak_ms * 1.15))
+            if tel.peak_ms > 0.95 * cur_ymax:
+                ax_prof.set_ylim(0.0, max(dt_ms * 1.15, tel.peak_ms * 1.15))
                 fig.canvas.draw()
 
             if show_kamm:
-                gg_all_line.set_data(a_lat_arr, a_long_arr)
+                gg_all_line.set_data(tel.a_lat, tel.a_long)
             play["last_plotted"] = n_ready
 
-        frame = min(play["frame"], n_ready - 1)
+        frame = play.clamp_frame(n_ready)
         if replayer.sync(frame, data):
             map_ctx.occ_img.set_data(replayer.grid.to_rgb())
 
         gv_norm = map_ctx.update_overlays(data, cfg, frame, u_bspline_plot, start_i=0)
-        car_art.update(data, cfg, frame, start_i=0, use_hue=hue_state["enabled"])
+        car_art.update(data, cfg, frame, start_i=0, use_hue=play.hue_mode)
 
-        t_now = t_all[frame]
+        t_now = float(t_all[frame])
         for cur in (cursor_v, cursor_a, cursor_delta, cursor_prof):
             cur.set_xdata([t_now, t_now])
 
-        a_long_f = controls[frame, 0]
         if show_kamm:
-            start_idx = max(0, frame - KAMM_TRAIL_STEPS)
-            gg_trail.set_data(a_lat[start_idx : frame + 1], controls[start_idx : frame + 1, 0])
-            gg_dot.set_data([a_lat[frame]], [a_long_f])
+            kf = prepare_kamm_frame(data, frame)
+            gg_trail.set_data(kf.trail_a_lat, kf.trail_a_long)
+            gg_dot.set_data([kf.dot_a_lat], [kf.dot_a_long])
 
-        v = states[frame, 3]
-        a_tot = np.hypot(a_long_f, a_lat[frame])
-        fs_label = FAILSAFE_LABELS[int(data["failsafe_mode"][frame])]
-        dist_str = (
-            f"dist = {data['progress'][frame]:5.1f} m (lap {data['progress'][frame] / track_len:.2f})"
-            if periodic
-            else f"dist = {data['progress'][frame]:4.1f}/{track_len:.1f} m"
-        )
-        gen_tag = "" if done else f" | LIVE {n_ready}/{n_total}"
-        if play["paused"]:
-            gen_tag += " [PAUSED]"
-        tot_ms_f = solve_ms[frame] + lidar_ms[frame] + grid_ms[frame] + planner_ms[frame] + other_ms[frame]
         hud_text.set_text(
-            f"t = {t_now:4.1f} s | v/vcap = {v:4.1f}/{vcap_0_arr[frame]:4.1f} m/s | {dist_str} | "
-            f"front = {data['d_visible'][frame]:4.1f} m | |g_vis| = {gv_norm:4.1f}{gen_tag}\n"
-            f"|a| = {a_tot:4.2f}/{a_fric:.2f} | clr = {data['min_clearance'][frame]:+5.2f} m | "
-            f"free = {data['mapped_free_area'][frame]:5.0f} m² | mode = {fs_label} | "
-            f"tick = {tot_ms_f:4.1f} ms (mpc {solve_ms[frame]:4.1f}, sfc {planner_ms[frame]:3.1f})"
+            format_single_hud(
+                data, cfg, frame, t_now, track_len, periodic, gv_norm,
+                n_ready, n_total, done, play.paused,
+            )
         )
-
-        if not play["paused"]:
-            if frame < n_ready - 1:
-                play["frame"] = frame + 1
-            elif done:
-                play["frame"] = 0
-
+        play.advance_if_playing(frame, n_ready, done)
         return all_artists_tuple
 
     anim, _ = setup_blitted_animation(
-        fig, init, update, lambda: all_artists_tuple, interval_ms=int(cfg.dt * 1000)
+        fig, init, update, lambda: all_artists_tuple, interval_ms=session.interval_ms
     )
-    show_with_sigint(fig, source.request_stop if is_live else (lambda: None), interrupted)
+    show_with_sigint(fig, session.request_stop_all, interrupted)
     return anim
 
 
@@ -555,45 +451,36 @@ def animate_comparison(
     - "tiled" (deprecated, disabled by default): separate world per car laid out in English
       reading order inside a dynamic grid maximizing equal-aspect viewing scale.
     """
-    if len(sources) < 2:
-        raise ValueError("animate_comparison requires at least 2 simulation sources.")
-    if view_mode not in ("overlay", "tiled"):
-        raise ValueError(f"Invalid view_mode '{view_mode}'; expected 'overlay' or 'tiled'.")
-
-    n_cars = len(sources)
-    metas = [extract_source_meta(s) for s in sources]
-    is_live_list = [m.is_live for m in metas]
-    cfgs = [m.cfg for m in metas]
-    tracks = [m.track for m in metas]
-    periodics = [m.periodic for m in metas]
-    track_lens = [m.track_length for m in metas]
-    n_totals = [m.n_total for m in metas]
-    t_alls = [m.time for m in metas]
-    init_poses = [m.init_pose for m in metas]
-
-    vis_cfg = visual if visual is not None else cfgs[0].visual_config()
-    lw_scale = max(0.1, float(vis_cfg.graph_line_width))
-    tiled_enabled = bool(vis_cfg.enable_tiled_view) if enable_tiled_view is None else bool(enable_tiled_view)
-    if not tiled_enabled:
-        view_mode = "overlay"
-
-    car_colors, shades_list, car_names = resolve_car_identities(cfgs)
-
-    all_walls = np.vstack([track_wall_points(tr) for tr in tracks])
-    margin = 3.5
-    xlim = (float(all_walls[:, 0].min() - margin), float(all_walls[:, 0].max() + margin))
-    ylim = (float(all_walls[:, 1].min() - margin), float(all_walls[:, 1].max() + margin))
-    track_w = xlim[1] - xlim[0]
-    track_h = ylim[1] - ylim[0]
-
-    replayers = [OccupancyGridReplayer(cfgs[i], tracks[i], init_poses[i]) for i in range(n_cars)]
-    u_bspline_lists = [np.linspace(0.0, float(cfgs[i].bspline_n_ctrl - 3), 120) for i in range(n_cars)]
+    session = VizSession(
+        sources,
+        mode="compare",
+        visual=visual,
+        view_mode=view_mode,
+        match_car_color=match_car_color,
+        enable_tiled_view=enable_tiled_view,
+    )
+    n_cars = session.n_cars
+    cfgs = session.cfgs
+    tracks = session.tracks
+    periodics = session.periodics
+    track_lens = session.track_lens
+    n_totals = session.n_totals
+    t_alls = session.t_alls
+    init_poses = session.init_poses
+    vis_cfg = session.visual
+    lw_scale = session.lw_scale
+    tiled_enabled = session.tiled_enabled
+    car_colors = session.car_colors
+    shades_list = session.shades_list
+    car_names = session.car_names
+    xlim, ylim = session.xlim, session.ylim
+    track_w, track_h = session.track_w, session.track_h
+    replayers = session.replayers
+    u_bspline_lists = session.u_bspline_lists
 
     fig_w, fig_h = 15.2, 9.0
     fig = plt.figure(figsize=(fig_w, fig_h))
-    fig.canvas.manager.set_window_title(
-        f"Stage 8 Multi-Car Comparison: {' vs '.join(car_names)} ({cfgs[0].track_type})"
-    )
+    fig.canvas.manager.set_window_title(session.title)
 
     n_hud_rows = 1 + math.ceil(n_cars / 2)
     hud_ratio = 0.044 * n_hud_rows
@@ -853,12 +740,12 @@ def animate_comparison(
         framealpha=0.9,
     )
 
-    max_t_end = max(max(cfgs[i].dt, n_totals[i] * cfgs[i].dt) for i in range(n_cars))
-    max_speed_all = max(cfgs[i].max_speed for i in range(n_cars))
-    max_accel_all = max(cfgs[i].max_accel for i in range(n_cars))
-    min_brake_all = min(cfgs[i].max_brake for i in range(n_cars))
-    max_steer_deg_all = max(np.rad2deg(cfgs[i].max_steer) for i in range(n_cars))
-    dt_ms_ref = cfgs[0].dt * 1000.0
+    max_t_end = session.max_t_end
+    max_speed_all = session.max_speed_all
+    max_accel_all = session.max_accel_all
+    min_brake_all = session.min_brake_all
+    max_steer_deg_all = session.max_steer_deg_all
+    dt_ms_ref = session.dt_ms_ref
 
     ax_v = fig.add_subplot(gs_right[1])
     v_lines = [ax_v.plot([], [], color=car_colors[i], lw=0.7 * lw_scale)[0] for i in range(n_cars)]
@@ -926,19 +813,12 @@ def animate_comparison(
     for artist in [*common_artists, *overlay_artists, *tile_dynamic_artists]:
         artist.set_animated(True)
 
-    play = {
-        "frame": 0,
-        "paused": False,
-        "focus": 0,
-        "mode": view_mode,
-        "hue_mode": bool(match_car_color),
-        "trail_steps": None,
-        "last_ready": [-1] * n_cars,
-        "last_focus_plotted": -1,
-        "btn_unready": None,
-        "ov_grid_car": -1,
-        "ov_grid_frame": -1,
-    }
+    play = session.make_playback_state()
+    play["last_ready"] = [-1] * n_cars
+    play["last_focus_plotted"] = -1
+    play["btn_unready"] = None
+    play["ov_grid_car"] = -1
+    play["ov_grid_frame"] = -1
     interrupted = {"flag": False}
 
     def apply_button_unready_styles(unready_flags: list[bool]):
@@ -949,9 +829,9 @@ def animate_comparison(
             )
 
     def style_buttons():
-        mode_btn.label.set_text("Overlay" if play["mode"] == "overlay" else "Separate")
+        mode_btn.label.set_text("Overlay" if play.view_mode == "overlay" else "Separate")
         for i, (btn, ax_fb) in enumerate(zip(focus_btns, focus_btn_axes)):
-            is_foc = i == play["focus"]
+            is_foc = i == play.focus
             col = shades_list[i]["tint"]
             btn.color = col
             btn.hovercolor = col
@@ -965,7 +845,7 @@ def animate_comparison(
             apply_button_unready_styles(play["btn_unready"])
 
     def apply_view_state(redraw: bool = True):
-        is_ov = play["mode"] == "overlay"
+        is_ov = play.view_mode == "overlay"
         ax_map_overlay.set_visible(is_ov)
         ov_legend.set_visible(is_ov)
         for art in overlay_artists:
@@ -978,15 +858,15 @@ def animate_comparison(
 
         if is_ov:
             for i in range(n_cars):
-                ov_cars[i].hz_hue.set_visible(True if i != play["focus"] else play["hue_mode"])
+                ov_cars[i].hz_hue.set_visible(True if i != play.focus else play.hue_mode)
             for ln in ov_split_targets:
-                ln.set_visible(not play["hue_mode"])
+                ln.set_visible(not play.hue_mode)
         elif tiled_enabled:
             for _, t_car_art, _ in tile_entries:
-                t_car_art.hz_hue.set_visible(play["hue_mode"])
-                t_car_art.hz_other.set_visible(not play["hue_mode"])
-                t_car_art.hz_accel.set_visible(not play["hue_mode"])
-                t_car_art.hz_brake.set_visible(not play["hue_mode"])
+                t_car_art.hz_hue.set_visible(play.hue_mode)
+                t_car_art.hz_other.set_visible(not play.hue_mode)
+                t_car_art.hz_accel.set_visible(not play.hue_mode)
+                t_car_art.hz_brake.set_visible(not play.hue_mode)
 
         style_buttons()
         play["last_focus_plotted"] = -1
@@ -996,37 +876,27 @@ def animate_comparison(
             fig.canvas.draw()
 
     def set_focus(idx: int, redraw: bool = True):
-        play["focus"] = idx % n_cars
+        play.set_focus(idx)
         apply_view_state(redraw=redraw)
 
     def set_mode(new_mode: str, redraw: bool = True):
-        if tiled_enabled and new_mode in ("overlay", "tiled"):
-            play["mode"] = new_mode
+        if play.set_view_mode(new_mode):
             apply_view_state(redraw=redraw)
 
     def toggle_mode(_event=None):
-        if tiled_enabled:
-            set_mode("tiled" if play["mode"] == "overlay" else "overlay", redraw=True)
+        if play.toggle_view_mode():
+            apply_view_state(redraw=True)
 
     def toggle_hue(_event=None):
-        play["hue_mode"] = not play["hue_mode"]
+        play.toggle_hue_mode()
         apply_view_state(redraw=True)
 
     def on_trail_text_change(text: str):
         trail_ghost.set_visible(len(text.strip()) == 0)
 
     def on_trail_submit(text: str):
-        stripped = text.strip()
-        trail_ghost.set_visible(len(stripped) == 0)
-        if not stripped:
-            play["trail_steps"] = None
-            return
-        try:
-            val = int(stripped)
-            if val >= 0:
-                play["trail_steps"] = val
-        except ValueError:
-            pass
+        trail_ghost.set_visible(len(text.strip()) == 0)
+        play.set_trail_from_text(text)
 
     if tiled_enabled:
         mode_btn.on_clicked(toggle_mode)
@@ -1035,24 +905,18 @@ def animate_comparison(
     trail_box.on_text_change(on_trail_text_change)
     trail_box.on_submit(on_trail_submit)
 
-    def request_stop_all():
-        for s, lv in zip(sources, is_live_list):
-            if lv:
-                s.request_stop()
-
     def on_key(event):
         if getattr(trail_box, "capturekeystrokes", False):
             return
-        foc = play["focus"]
-        n_ready_foc = sources[foc].status()[0] if is_live_list[foc] else n_totals[foc]
+        n_ready_foc = session.ready_count(play.focus)
         if event.key == " ":
-            play["paused"] = not play["paused"]
-        elif event.key == "right" and n_ready_foc > 0:
-            play["frame"] = min(play["frame"] + 10, n_ready_foc - 1)
-        elif event.key == "left" and n_ready_foc > 0:
-            play["frame"] = max(play["frame"] - 10, 0)
+            play.toggle_pause()
+        elif event.key == "right":
+            play.step_frame(+10, n_ready_foc)
+        elif event.key == "left":
+            play.step_frame(-10, n_ready_foc)
         elif event.key == "tab":
-            set_focus(play["focus"] + 1, redraw=True)
+            set_focus(play.focus + 1, redraw=True)
         elif event.key == "m":
             toggle_mode()
         elif event.key == "c":
@@ -1063,21 +927,18 @@ def animate_comparison(
                 set_focus(idx, redraw=True)
 
     def on_close(_event):
-        request_stop_all()
+        session.request_stop_all()
 
     def _resolve_scrub_frame(xdata: float) -> int | None:
-        foc = play["focus"]
-        n_ready_foc = sources[foc].status()[0] if is_live_list[foc] else n_totals[foc]
-        if n_ready_foc <= 0:
-            return None
-        return int(np.clip(round(float(xdata) / cfgs[foc].dt), 0, n_ready_foc - 1))
+        foc = play.focus
+        return play.resolve_scrub_frame(xdata, cfgs[foc].dt, session.ready_count(foc))
 
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event", on_close)
     scrubber = TimelineScrubber(fig, (ax_v, ax_a, ax_delta, ax_prof), play, _resolve_scrub_frame)
 
     def _active_artists():
-        if play["mode"] == "overlay":
+        if play.view_mode == "overlay":
             return tuple([*common_artists, *overlay_artists])
         return tuple([*common_artists, *tile_dynamic_artists])
 
@@ -1092,66 +953,52 @@ def animate_comparison(
             plt.close(fig)
             return _active_artists()
 
-        datas = [_read_source_arrays(sources[i], cfgs[i], n_totals[i]) for i in range(n_cars)]
+        datas = session.read_all()
         readys = [d["n_ready"] for d in datas]
         all_done = all(d["done"] for d in datas)
-        foc = play["focus"]
+        foc = play.focus
 
         if max(readys) == 0:
-            errs = [d["err"] for d in datas if d["err"] is not None]
-            hud_text.set_text(f"ERROR: {errs[0]}" if errs else f"Generating step 0/{max(n_totals)}...")
+            hud_text.set_text(format_waiting_hud([d["err"] for d in datas], n_totals))
             return _active_artists()
 
         if (readys != play["last_ready"]) or (foc != play["last_focus_plotted"]):
-            peak_ms = 0.0
-            for i in range(n_cars):
-                nr = readys[i]
+            tel = prepare_compare_telemetry(datas, t_alls, cfgs, readys, foc)
+            for i, s in enumerate(tel.series):
                 is_foc = i == foc
                 lw = (1.0 if is_foc else 0.55) * lw_scale
                 alpha = 1.0 if is_foc else 0.72
-                if nr > 0:
-                    ts = t_alls[i][:nr]
-                    d = datas[i]
-                    v_lines[i].set_data(ts, d["states"][:nr, 3])
-                    a_lines[i].set_data(ts, d["controls"][:nr, 0])
-                    steer_lines[i].set_data(ts, np.rad2deg(d["states"][:nr, 4]))
-                    solve_lines[i].set_data(ts, d["solve_ms"][:nr])
-                    peak_ms = max(peak_ms, float(np.max(d["solve_ms"][:nr])))
+                if readys[i] > 0:
+                    v_lines[i].set_data(s.ts, s.v)
+                    a_lines[i].set_data(s.ts, s.a_long)
+                    steer_lines[i].set_data(s.ts, s.steer_deg)
+                    solve_lines[i].set_data(s.ts, s.solve_ms)
                 for ln in (v_lines[i], a_lines[i], steer_lines[i], solve_lines[i]):
                     ln.set_linewidth(lw)
                     ln.set_alpha(alpha)
 
-            nr_f = readys[foc]
-            if nr_f > 0:
-                df = datas[foc]
-                ts_f = t_alls[foc][:nr_f]
-                vt_focus_line.set_data(ts_f, df["v_theta"][:nr_f])
-                vs_f = df["states"][:nr_f, 3]
-                power_focus_line.set_data(ts_f, np.minimum(cfgs[foc].max_accel, cfgs[foc].power_to_mass / (vs_f + 0.1)))
-            else:
-                vt_focus_line.set_data([], [])
-                power_focus_line.set_data([], [])
+            vt_focus_line.set_data(tel.focus_ts, tel.focus_v_theta)
+            power_focus_line.set_data(tel.focus_ts, tel.focus_power)
 
             cur_ymax = ax_prof.get_ylim()[1]
-            if peak_ms > 0.95 * cur_ymax:
-                ax_prof.set_ylim(0.0, max(dt_ms_ref * 1.15, peak_ms * 1.15))
+            if tel.peak_ms > 0.95 * cur_ymax:
+                ax_prof.set_ylim(0.0, max(dt_ms_ref * 1.15, tel.peak_ms * 1.15))
                 fig.canvas.draw()
 
             play["last_ready"] = list(readys)
             play["last_focus_plotted"] = foc
 
         foc_ready = readys[foc]
-        frame_view = min(play["frame"], max(0, foc_ready - 1))
-        trail_steps = play["trail_steps"]
-        t_start = 0 if trail_steps is None else max(0, frame_view - trail_steps)
+        frame_view = play.clamp_frame(foc_ready)
+        t_start = play.trail_start_index(frame_view)
 
-        unready_flags = [not (foc_ready > 0 and frame_view < readys[i]) for i in range(n_cars)]
+        unready_flags = play.compute_unready_flags(frame_view, readys)
         if unready_flags != play["btn_unready"]:
             apply_button_unready_styles(unready_flags)
             play["btn_unready"] = list(unready_flags)
             fig.canvas.draw()
 
-        if play["mode"] == "overlay":
+        if play.view_mode == "overlay":
             if foc_ready > 0:
                 df = datas[foc]
                 changed = replayers[foc].sync(frame_view, df)
@@ -1171,7 +1018,7 @@ def animate_comparison(
                 if unready_flags[i]:
                     ov_cars[i].clear(split_targets=splits)
                     continue
-                use_hue = True if i != foc else play["hue_mode"]
+                use_hue = True if i != foc else play.hue_mode
                 ov_cars[i].update(
                     datas[i], cfgs[i], frame_view, start_i=t_start,
                     use_hue=use_hue, split_targets=splits,
@@ -1189,29 +1036,23 @@ def animate_comparison(
                 if replayers[i].sync(frame_view, d):
                     t_ctx.occ_img.set_data(replayers[i].grid.to_rgb())
                 t_ctx.update_overlays(d, cfgs[i], frame_view, u_bspline_lists[i], start_i=t_start)
-                t_car_art.update(d, cfgs[i], frame_view, start_i=t_start, use_hue=play["hue_mode"])
+                t_car_art.update(d, cfgs[i], frame_view, start_i=t_start, use_hue=play.hue_mode)
 
-        t_now = t_alls[foc][frame_view] if foc_ready > 0 else 0.0
+        t_now = float(t_alls[foc][frame_view]) if foc_ready > 0 else 0.0
         for cur in (cursor_v, cursor_a, cursor_delta, cursor_prof):
             cur.set_xdata([t_now, t_now])
 
         hud_text.set_text(
             _format_comparison_hud(
                 datas, readys, unready_flags, car_names, track_lens, periodics,
-                t_now, foc, frame_view, all_done, n_totals, play["paused"],
+                t_now, foc, frame_view, all_done, n_totals, play.paused,
             )
         )
-
-        if not play["paused"]:
-            if frame_view < foc_ready - 1:
-                play["frame"] = frame_view + 1
-            elif datas[foc]["done"] and foc_ready > 0:
-                play["frame"] = 0
-
+        play.advance_if_playing(frame_view, foc_ready, bool(datas[foc]["done"]))
         return _active_artists()
 
     anim, wrapped_update = setup_blitted_animation(
-        fig, init, _update_inner, _active_artists, interval_ms=int(cfgs[0].dt * 1000)
+        fig, init, _update_inner, _active_artists, interval_ms=session.interval_ms
     )
 
     fig._compare_ctrl = {
@@ -1252,183 +1093,34 @@ def animate_comparison(
         "anim": anim,
     }
 
-    show_with_sigint(fig, request_stop_all, interrupted)
+    show_with_sigint(fig, session.request_stop_all, interrupted)
     return anim
 
 
-def _print_comparison_summary(results: list[dict]) -> None:
-    print("\n--- Side-by-Side Comparison Summary ---")
-    for res in results:
-        if len(res["time"]) == 0:
-            continue
-        cfg = res["cfg"]
-        laps = res["progress"][-1] / res["track_length"]
-        n_col = int(np.sum(res["collisions"]))
-        n_fs = int(np.sum(res["failsafe_mode"] > 0))
-        print(
-            f"  [{cfg.car_name}] dist={res['progress'][-1]:.1f}m ({laps:.2f} laps) | "
-            f"min_clr={np.min(res['min_clearance']):+.3f}m (col={n_col}, fs={n_fs}) | "
-            f"v_max={np.max(res['states'][:, 3]):.2f}m/s | "
-            f"mpc_mean={np.mean(res['solve_times_ms']):.1f}ms | "
-            f"sfc_mean={np.mean(res['planner_times_ms']):.1f}ms"
-        )
-
-
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Stage 8 Live & Resumable Zero-Rebuild MPCC Visualizer")
-    parser.add_argument("--load", type=str, default=None, help="Load & resume simulation from .npz file")
-    parser.add_argument("--save", type=str, default=None, help="Save checkpoints to .npz path (default: sim_save.npz or --load path)")
-    parser.add_argument("--no-save", action="store_true", help="Disable checkpoint saving")
-    parser.add_argument("--no-resume", action="store_true", help="View a loaded file without generating more steps")
-    parser.add_argument("--track", type=str, default=None, help="Track type: wide_circuit, forked_track, simple_forked_track, blind_loop, dead_end, rectangle, figure8")
-    parser.add_argument("--obstacles", action="store_true", help="Enable interior circular obstacles on wide_circuit / forked_track")
-    parser.add_argument("--duration", type=float, default=None, help="Target simulation duration [s] (can extend a loaded run)")
-    parser.add_argument("--save-every", type=int, default=10, help="Checkpoint interval in simulation steps")
-    parser.add_argument("--event-log", type=str, default=None, help="Path for simulation event text log")
-    parser.add_argument("--no-event-log", action="store_true", help="Disable simulation event text log")
-    parser.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved .npz checkpoints side-by-side")
-    parser.add_argument("--compare-preset", choices=["sfc", "sfc_poly", "sfc_algo", "smooth", "wall", "vis", "tail", "cubic_cushion"], default=None, help="Run a live multi-car A/B comparison preset")
-    parser.add_argument("--car", action="append", default=None, help="Repeatable car override for live comparison, e.g. 'name=With SFC,use_sfcs=true'")
-    parser.add_argument("--view-mode", choices=["overlay", "tiled"], default="overlay", help="Initial comparison view mode")
-    parser.add_argument("--enable-tiled-view", action="store_true", help="Enable deprecated separate-world tiled comparison view")
-    parser.add_argument("--show-track-outline", action="store_true", help="Show ground-truth track walls on the map")
-    parser.add_argument("--show-track-spline", action="store_true", help="Show ground-truth track centerline spline on the map")
-    parser.add_argument("--show-footprint-circles", action="store_true", help="Show 3-circle collision footprint overlay on the map")
-    parser.add_argument("--match-car-color", action="store_true", help="Match driven trail and MPC horizon hue to each car's color")
-    parser.add_argument("--kamm", action="store_true", help="Show Kamm's circle panel (single-car mode)")
-    parser.add_argument("--graph-line-width", type=float, default=None, help="Base telemetry graph line width in pt (default from VisualConfig)")
-    return parser
+    return build_base_arg_parser("Stage 8 Live & Resumable Zero-Rebuild MPCC Visualizer")
 
 
 def main() -> None:
     parser = _build_arg_parser()
     args = parser.parse_args()
-
-    visual = VisualConfig()
-    if args.enable_tiled_view:
-        visual.enable_tiled_view = True
-    if args.show_track_outline:
-        visual.show_track_outline = True
-    if args.show_track_spline:
-        visual.show_track_spline = True
-    if args.show_footprint_circles:
-        visual.show_footprint_circles = True
-    if args.match_car_color:
-        visual.match_path_color_to_car = True
-    if args.kamm:
-        visual.show_kamm_circle = True
-    if args.graph_line_width is not None:
-        visual.graph_line_width = args.graph_line_width
-
-    if args.compare:
-        if len(args.compare) < 2:
-            parser.error("--compare requires at least 2 .npz checkpoint paths.")
-        comp_sources = [_checkpoint_to_source_dict(load_checkpoint(p)) for p in args.compare]
-        animate_comparison(
-            comp_sources,
-            view_mode=args.view_mode,
-            match_car_color=True if args.view_mode == "overlay" else visual.match_path_color_to_car,
-            enable_tiled_view=visual.enable_tiled_view,
+    run_visualizer_cli(
+        parser,
+        args,
+        run_single_fn=lambda src, *, show_kamm_circle, match_car_color, visual, args: animate_results(
+            src,
+            show_kamm_circle=show_kamm_circle,
+            match_car_color=match_car_color,
             visual=visual,
-        )
-        _print_comparison_summary(comp_sources)
-        return
-
-    if args.compare_preset or args.car:
-        world = WorldConfig()
-        if args.track is not None:
-            world.track_type = args.track
-        if args.obstacles:
-            world.add_obstacles = True
-        if args.duration is not None:
-            world.sim_duration = args.duration
-
-        base_car = CarConfig()
-        if args.no_event_log:
-            base_car.enable_event_log = False
-
-        if args.compare_preset:
-            cars = make_comparison_cars(args.compare_preset, base_car=base_car)
-        else:
-            cars = [parse_car_spec(spec, idx, base_car=base_car) for idx, spec in enumerate(args.car)]
-        if len(cars) < 2:
-            parser.error("Live comparison requires at least 2 cars (use --compare-preset or 2+ --car flags).")
-
-        save_prefix = None if args.no_save else (args.save or "sim_compare")
-        bufs, workers = start_multi_live_simulation(
-            world,
-            cars,
+        ),
+        run_compare_fn=lambda srcs, *, view_mode, match_car_color, enable_tiled_view, visual, args: animate_comparison(
+            srcs,
+            view_mode=view_mode,
+            match_car_color=match_car_color,
+            enable_tiled_view=enable_tiled_view,
             visual=visual,
-            save_prefix=save_prefix,
-            save_every=args.save_every,
-            event_log_prefix=args.event_log,
-        )
-        try:
-            animate_comparison(
-                bufs,
-                view_mode=args.view_mode,
-                match_car_color=True if args.view_mode == "overlay" else visual.match_path_color_to_car,
-                enable_tiled_view=visual.enable_tiled_view,
-                visual=visual,
-            )
-        except KeyboardInterrupt:
-            print("\nInterrupted by user; saving checkpoints...")
-        finally:
-            for b in bufs:
-                b.request_stop()
-            for w in workers:
-                w.join(timeout=5.0)
-        _print_comparison_summary([b.to_dict() for b in bufs])
-        return
-
-    cfg = SimConfig()
-    if args.track is not None:
-        cfg.track_type = args.track
-    if args.obstacles:
-        cfg.add_obstacles = True
-    if args.no_event_log:
-        cfg.enable_event_log = False
-    cfg = SimConfig.from_parts(cfg.world_config(), cfg.car_config(), visual)
-
-    save_path = None if args.no_save else (args.save or args.load or "sim_save.npz")
-    buf, worker = start_live_simulation(
-        cfg=cfg,
-        save_path=save_path,
-        resume_from=args.load,
-        target_duration=args.duration,
-        save_every=args.save_every,
-        generate=not args.no_resume,
-        event_log_path=args.event_log,
+        ),
     )
-
-    try:
-        animate_results(
-            buf,
-            show_kamm_circle=visual.show_kamm_circle,
-            match_car_color=True if args.match_car_color else None,
-            visual=visual,
-        )
-    except KeyboardInterrupt:
-        print("\nInterrupted by user; saving checkpoint...")
-    finally:
-        if worker is not None:
-            buf.request_stop()
-            worker.join(timeout=5.0)
-
-    res = buf.to_dict()
-    if len(res["time"]) > 0:
-        a_tot = np.hypot(res["controls"][:, 0], res["a_lat"])
-        laps = res["progress"][-1] / res["track_length"]
-        n_col = int(np.sum(res["collisions"]))
-        print(
-            f"Stopped/Done ({res['cfg'].track_type}, {len(res['time'])}/{buf.n_steps} steps). "
-            f"Dist: {res['progress'][-1]:.1f} m ({laps:.2f} laps) | "
-            f"Mapped free: {res['mapped_free_area'][-1]:.1f} m^2 | "
-            f"Min 3-circle clr: {np.min(res['min_clearance']):+.3f} m (col={n_col}) | "
-            f"Peak |a|: {np.max(a_tot):.2f}/{res['cfg'].mu * res['cfg'].g:.2f} m/s^2 | "
-            f"Mean solve: {np.mean(res['solve_times_ms']):.2f} ms | "
-            f"Mean plan/SFC: {np.mean(res['planner_times_ms']):.2f} ms"
-        )
 
 
 if __name__ == "__main__":

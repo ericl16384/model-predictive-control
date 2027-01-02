@@ -1,8 +1,9 @@
 """
-Configuration parameters for Stage 7 Zero-Rebuild Algebraic B-Spline MPCC,
-Oriented-Rectangle SFCs, Multi-Knot Kamm-Aware v_cap(theta), Delayed-Shift
-Active Perception, Conservative LiDAR Wedge Rasterization, and Multi-Car
-Side-by-Side Benchmarking (`WorldConfig` + `CarConfig` + `VisualConfig` + `SimConfig` facade).
+Configuration parameters for Stage 8 Zero-Rebuild Algebraic B-Spline MPCC,
+Strictly FREE-Only Convex Polygon SFCs, Embedded Contingency Braking Tail
+with SFC-Native Reaction Coasting (`t_delay`), Active Blind-Corner Perception (`g_vis`),
+Conservative LiDAR Wedge Rasterization, and Multi-Car Side-by-Side Benchmarking
+(`WorldConfig` + `CarConfig` + `VisualConfig` + `SimConfig` facade).
 """
 
 from dataclasses import asdict, dataclass, fields, replace
@@ -18,6 +19,15 @@ DEFAULT_CAR_COLORS: tuple[str, ...] = (
     "#17becf",
 )
 
+COMPARISON_PRESETS: tuple[str, ...] = (
+    "sfc_poly",
+    "sfc_algo",
+    "smooth",
+    "wall",
+    "vis",
+    "cubic_cushion",
+)
+
 
 @dataclass
 class WorldConfig:
@@ -25,7 +35,7 @@ class WorldConfig:
 
     # Track selection: "wide_circuit", "forked_track", "simple_forked_track", "blind_loop", "dead_end", "rectangle", "figure8"
     track_type: str = "wide_circuit"
-    add_obstacles: bool = True                 # Stage 7: expose interior circular obstacles toggle
+    add_obstacles: bool = True                 # Expose interior circular obstacles toggle
 
     # Simulation clock
     dt: float = 0.2                            # [s]
@@ -85,31 +95,29 @@ class CarConfig:
     circle_radius: float = 0.962               # [m] circumscribes each 1.067 m x 1.6 m third
     wall_hard_pad: float = 0.05                # [m] mandatory hard clearance beyond 3-circle footprint
 
-    # TODO: Calibrate placeholders once sensor noise & actuation latency are modeled in sim
+    # Placeholders awaiting hardware/noise calibration once sensor noise & actuation latency are modeled
     wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
+    wall_pin_turn_gain: float = 0.5            # [-] gain on R_min*(1-cos(alpha)) heading-aware wall cushion (0 disables)
 
-    # Stage 4/7: Anti-ICS, Safe Speed Envelope & Failsafe parameters
-    max_failsafe_steps: int = 2                # [steps] N_failsafe -> t_delay = N_failsafe * dt
+    # Anti-ICS contingency braking tail & failsafe parameters
+    max_failsafe_steps: int = 2                # [steps] N_failsafe -> coasting/reaction step t_delay = N_failsafe * dt
     a_brake_safe_ratio: float = 0.7            # [-] conservative braking fraction for Anti-ICS
-    a_lat_safe_ratio: float = 0.7              # [-] conservative cornering friction fraction for v_cap
-    use_vcap: bool = False                     # Disabled (superseded by embedded contingency braking tail)
-    vcap_n_knots: int = 50                     # [-] 1D uniform cubic B-spline control points for v_cap
+    a_lat_safe_ratio: float = 0.7              # [-] conservative friction fraction for contingency braking tail
     use_contingency_tail: bool = True          # Embedded coarse contingency braking tail (Anti-ICS)
-    contingency_knots: int = 10                # [-] N_b coarse braking knots attached at end of horizon
-    contingency_dt: float = 0.6                # [s] coarse time step dt_b per contingency knot
+    contingency_knots: int = 10                # [-] N_b coarse braking knots following the coasting step
+    contingency_dt: float = 0.6                # [s] coarse time step dt_b per contingency braking knot
     e_psi_term_max: float = np.deg2rad(25.0)   # [rad] tightened terminal heading alignment bound
     force_fail_steps: tuple[int, ...] = ()     # optional tick indices to inject forced solver failures
 
-    # Stage 7: Zero-Rebuild Local Uniform Cubic B-Spline & Min-Curvature Pass
+    # Zero-Rebuild Local Uniform Cubic B-Spline & Min-Curvature Pass
     bspline_n_ctrl: int = 75                   # [-] M control points in local NLP spline window (covers horizon + tail)
     bspline_ctrl_ds: float = 3.0               # [m] nominal arc-length spacing per control point
     bspline_n_back: int = 3                    # [-] control points anchored behind vehicle
     bspline_smooth_iters: int = 0              # [-] temporarily disabled (0) to isolate SFC/control behavior
     bspline_smooth_omega: float = 0.45         # [-] under-relaxation factor for biharmonic update
 
-    # Stage 7: Per-Knot Safe Flight Corridors (Polygon Decomp or Oriented Rectangles)
-    use_sfcs: bool = True                      # Temporary diagnostic toggle: False uses Stage 6 spline corridor walls
+    # Strictly FREE-Only Per-Knot Safe Flight Corridors (Polygon Decomp or Oriented Rectangles)
     sfc_expansion_mode: str = "polygon_decomp" # "polygon_decomp" (spline-indexed tangent clipping), "three_phase", or "alternating"
     sfc_station_ds: float = 5.0                # [m] arc-length spacing between spline-indexed SFC station segments
     sfc_poly_long_pad: float = 8.0             # [m] longitudinal bbox pad ahead/behind each station segment before clipping
@@ -120,24 +128,26 @@ class CarConfig:
     sfc_long_fwd_margin: float = 20.0          # [m] extra buffer beyond footprint + cushion + 1-tick travel
     sfc_max_long_back: float = 5.0             # [m] max backward expansion from seed
 
-    # Stage 7: Active Blind-Corner Perception (Delayed Linearized Frontier Shift)
+    # Active Blind-Corner Perception (Virtual LOS Probe + Programmatic Objective Reward)
     vis_probe_offset: float = 1.5              # [m] lateral offset for virtual LOS probes
     vis_probe_max_ahead: float = 35.0          # [m] max spline lookahead beyond frontier for LOS probe
-    vis_shift_gamma: float = 0.5               # [-] hardcoded conservatism factor (locked in)
-    vis_shift_k_safe: int = 2                  # [-] strict unshifted knots k = 1..k_safe
-    vis_shift_max: float = 15.0                # [m] max clipped linearized frontier shift
+    vis_probe_lookahead_knot: int = 6          # [-] future horizon knot used as virtual LiDAR origin for peeking
+    vis_shift_gamma: float = 0.5               # [-] conservatism scaling on linearized frontier gain
+    vis_shift_k_safe: int = 2                  # [-] skip active-perception reward on immediate knots k = 1..k_safe
+    vis_shift_max: float = 15.0                # [m] smooth saturation cap on visibility shift
+    vis_progress_ratio: float = 0.20           # [-] value of revealing 1 m of unseen road vs. driving 1 m forward
 
-    # Stage 5/6/7: 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
+    # 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
     lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
     lidar_fov_deg: float = 270.0               # [deg] forward-centered field of view
-    lidar_range: float = 50.0                 # [m] max LiDAR range
+    lidar_range: float = 50.0                  # [m] max LiDAR range
     lidar_mount_offset: float = 1.2            # [m] forward offset from rear axle along chassis
     lidar_ray_jitter: bool = True              # per-ray uniform phase offset in [-0.5*dtheta, +0.5*dtheta]
     lidar_seed: int | None = 42                # RNG seed (None for non-deterministic jitter)
     lidar_wedge_d_min: float = 0.75            # [m] min detectable obstacle width for wedge radius cap
     lidar_wedge_pad_cells: float = 1.0         # [cells] radial pad subtracted from wedge endpoints
 
-    # Stage 5: Raw (uninflated) log-odds occupancy grid parameters (static world, clamped)
+    # Raw (uninflated) log-odds occupancy grid parameters (static world, clamped)
     log_odds_occ: float = 0.85                 # [log-odds] hit update (p ~ 0.70)
     log_odds_free: float = -0.40               # [log-odds] free-traversal update (p ~ 0.40)
     log_odds_min: float = -5.0                 # [log-odds] lower clamp (prevents overflow)
@@ -158,13 +168,13 @@ class CarConfig:
     w_slack_lin: float = 500.0                 # heavy penalty on friction-circle violation
     w_slack_quad: float = 2000.0
 
-    # Stage 4/7: Exact-penalty safety slack multipliers (never hardcode linear slack weights)
+    # Exact-penalty safety slack multipliers (never hardcode linear slack weights)
     wall_slack_margin: float = 5.0             # [-] multiplier over max cumulative progress reward
     ics_slack_margin: float = 5.0              # [-] multiplier over max cumulative progress reward
     term_align_slack_margin: float = 5.0       # [-] multiplier for softened terminal alignment bounds
     w_imp: float = 50.0                        # impact kinetic energy penalty (s_wall * v^2)
 
-    # Stage 7: Simulation Event Text Log
+    # Simulation Event Text Log
     enable_event_log: bool = True              # write notable simulation events to a text log file
     event_log_slow_tick_ms: float = 1500.0     # [ms] threshold for logging SLOW_TICK events
     event_log_slack_thresh: float = 1e-3       # threshold for logging EMERGENCY_BRAKE_ICS slack activations
@@ -234,7 +244,7 @@ class SimConfig(CarConfig, WorldConfig, VisualConfig):
     def spline_pad_fwd(self) -> float:
         """Programmatic forward spline extension covering horizon, contingency tail, local B-spline, and footprint."""
         tail_reach = (
-            self.contingency_knots * self.contingency_dt * self.max_speed
+            (self.t_delay + self.contingency_knots * self.contingency_dt) * self.max_speed
             if self.use_contingency_tail
             else 0.0
         )
@@ -255,8 +265,8 @@ class SimConfig(CarConfig, WorldConfig, VisualConfig):
 
     @property
     def total_horizon_knots(self) -> int:
-        """Total NLP knots across the racing horizon and active contingency braking tail."""
-        return self.horizon + (self.contingency_knots if self.use_contingency_tail else 0)
+        """Total NLP knots across the racing horizon and active contingency braking tail (including coast step)."""
+        return self.horizon + (self.contingency_knots + 1 if self.use_contingency_tail else 0)
 
     @property
     def w_wall_lin(self) -> float:
@@ -270,23 +280,39 @@ class SimConfig(CarConfig, WorldConfig, VisualConfig):
     def w_term_align_lin(self) -> float:
         return self.term_align_slack_margin * self.total_horizon_knots * self.w_prog * self.max_speed
 
+    @property
+    def min_turn_radius(self) -> float:
+        """Minimum kinematic bicycle turning radius R_min = L / tan(delta_max)."""
+        return self.wheelbase / float(np.tan(self.max_steer))
+
+    @property
+    def w_vis(self) -> float:
+        """Programmatic visibility-gain weight scaled to horizon progress reward w_prog / (dt * N_vis)."""
+        n_vis = max(1, self.horizon - self.vis_shift_k_safe)
+        return self.vis_progress_ratio * self.w_prog / (self.dt * n_vis)
+
+    @property
+    def v_seed_min(self) -> float:
+        """Minimum SFC seed march speed ensuring horizon SFCs span max(2*station_ds, R_min)."""
+        return max(2.0 * self.sfc_station_ds, self.min_turn_radius) / (self.horizon * self.dt)
+
+    @property
+    def v_stall_thresh(self) -> float:
+        """Kinematic near-stop speed threshold (within 1 tick of a dead stop under safe braking)."""
+        return self.a_brake_safe * self.dt
+
 
 def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list[CarConfig]:
-    """Builds a pair of `CarConfig` instances for common A/B comparison presets."""
+    """Builds a list of `CarConfig` instances for common A/B comparison presets."""
     base = CarConfig() if base_car is None else base_car
     presets: dict[str, list[tuple[str, dict]]] = {
-        "sfc": [
-            ("No SFC", {"use_sfcs": False}),
-            ("With SFC", {"use_sfcs": True}),
-        ],
         "sfc_poly": [
-            ("Polygon SFC", {"use_sfcs": True, "sfc_expansion_mode": "polygon_decomp"}),
-            ("Rect SFC (3-phase)", {"use_sfcs": True, "sfc_expansion_mode": "three_phase"}),
-            ("No SFC", {"use_sfcs": False}),
+            ("Polygon SFC", {"sfc_expansion_mode": "polygon_decomp"}),
+            ("Rect SFC (3-phase)", {"sfc_expansion_mode": "three_phase"}),
         ],
         "sfc_algo": [
-            ("Old SFC", {"use_sfcs": True, "sfc_expansion_mode": "alternating"}),
-            ("New SFC (3-phase)", {"use_sfcs": True, "sfc_expansion_mode": "three_phase"}),
+            ("Old SFC", {"sfc_expansion_mode": "alternating"}),
+            ("New SFC (3-phase)", {"sfc_expansion_mode": "three_phase"}),
         ],
         "smooth": [
             ("Smooth=0", {"bspline_smooth_iters": 0}),
@@ -297,12 +323,8 @@ def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list
             ("w_wall=5", {"w_wall": 5.0}),
         ],
         "vis": [
-            ("Vis=0.0", {"vis_shift_gamma": 0.0}),
-            ("Vis=0.5", {"vis_shift_gamma": 0.5}),
-        ],
-        "tail": [
-            ("Tail On", {"use_contingency_tail": True, "use_vcap": False}),
-            ("v_cap On", {"use_contingency_tail": False, "use_vcap": True}),
+            ("Vis Off", {"vis_shift_gamma": 0.0, "vis_progress_ratio": 0.0}),
+            ("Vis On", {"vis_shift_gamma": 0.5, "vis_progress_ratio": base.vis_progress_ratio}),
         ],
         "cubic_cushion": [
             ("Enabled Cubic Cushion", {"w_wall": 40.0}),
