@@ -2087,22 +2087,35 @@ def estimate_visibility_gradient(
     spline,
     occ_grid: OccupancyGrid,
     cfg: SimConfig,
+    probe_pose: tuple[float, float, float] | None = None,
+    probe_theta: float | None = None,
 ) -> np.ndarray:
     """
     Zero-cheating virtual line-of-sight probe against already-mapped OCCUPIED cells
     in `occ_grid` to estimate g_vis = grad_{x,y}(theta_frontier) along the lateral normal.
+    When `probe_pose` is provided and confirmed FREE, probes from that lookahead pose so
+    corner peeking stays within `lidar_range` even when FREE-only SFCs extend far ahead.
     Automatically returns [0, 0] when theta_frontier is beyond horizon/stopping reach (Lap 2+).
     """
     d_front = theta_frontier - theta
     if d_front >= cfg.frontier_scan_max - 2.0 or cfg.vis_shift_gamma <= 0.0:
         return np.zeros(2, dtype=np.float64)
 
-    _, _, cos_phi, sin_phi, _ = spline.eval_point(theta)
-    nx, ny = -sin_phi, cos_phi  # unit left normal
+    eff_x, eff_y, eff_psi = x, y, psi
+    eff_theta = theta
+    if probe_pose is not None and probe_theta is not None:
+        px_cand = probe_pose[0] + cfg.lidar_mount_offset * np.cos(probe_pose[2])
+        py_cand = probe_pose[1] + cfg.lidar_mount_offset * np.sin(probe_pose[2])
+        if bool(occ_grid.is_free(np.array([px_cand]), np.array([py_cand]))[0]):
+            eff_x, eff_y, eff_psi = probe_pose
+            eff_theta = float(probe_theta)
 
-    # Sensor origin at current pose
-    ox = x + cfg.lidar_mount_offset * np.cos(psi)
-    oy = y + cfg.lidar_mount_offset * np.sin(psi)
+    _, _, cos_phi, sin_phi, _ = spline.eval_point(eff_theta)
+    nx, ny = -sin_phi, cos_phi  # unit vector perpendicular to spline tangent (left of travel)
+
+    # Sensor origin at effective probe pose
+    ox = eff_x + cfg.lidar_mount_offset * np.cos(eff_psi)
+    oy = eff_y + cfg.lidar_mount_offset * np.sin(eff_psi)
 
     # Clamp lateral probe offsets inside confirmed FREE space
     step = occ_grid.res
@@ -2124,18 +2137,19 @@ def estimate_visibility_gradient(
     if d_plus + d_minus < 0.2:
         return np.zeros(2, dtype=np.float64)
 
-    # Candidate spline targets starting at theta_frontier forward
-    max_ahead = cfg.vis_probe_max_ahead
+    # Scan along spline starting ahead of effective probe pose out past theta_frontier (capped by lidar_range)
+    s_probe_start = max(eff_theta + 1.0, min(theta_frontier, eff_theta + 0.5 * cfg.lidar_range))
+    s_probe_end = theta_frontier + cfg.vis_probe_max_ahead
     if not spline.periodic:
-        max_ahead = min(max_ahead, max(0.0, spline.length - theta_frontier))
-    if max_ahead < 1.0:
+        s_probe_end = min(s_probe_end, spline.length)
+    if s_probe_end <= s_probe_start + 1.0:
         return np.zeros(2, dtype=np.float64)
 
-    s_cand = theta_frontier + np.arange(1.0, max_ahead + 1e-9, 1.0)
+    s_cand = np.arange(s_probe_start, s_probe_end + 1e-9, 1.0)
     qx, qy, _, _ = _sample_global_spline(spline, s_cand)
 
     def probe_visible_s(px0: float, py0: float) -> float:
-        best_s = theta_frontier
+        best_s = s_probe_start - 1.0
         for idx in range(len(s_cand)):
             dx = qx[idx] - px0
             dy = qy[idx] - py0

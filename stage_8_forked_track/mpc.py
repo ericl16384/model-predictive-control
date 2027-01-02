@@ -372,10 +372,11 @@ class KinematicMPCC:
             return e_c, e_l, e_psi
 
         def apply_sfc(x_k, s_w, Ax_param, Ay_param, b_param, knot_idx):
-            """Applies strictly FREE-only SFC half-spaces to all 3 footprint circles."""
+            """Applies strictly FREE-only SFC half-spaces to all 3 footprint circles with heading-aware R_min cushion."""
             cos_psi = ca.cos(x_k[2])
             sin_psi = ca.sin(x_k[2])
             d_margin = cfg.wall_margin_base + cfg.wall_margin_tau * x_k[3]
+            R_min = cfg.min_turn_radius
 
             cushion = 0
             for d_j in cfg.circle_offsets:
@@ -388,7 +389,15 @@ class KinematicMPCC:
                     lhs = ax_i * cx + ay_i * cy
                     self.opti.subject_to(lhs <= b_i + s_w)
                     d_clr = b_i - lhs
-                    pen = ca.fmax(0.0, d_margin - d_clr) / d_margin
+                    if cfg.wall_pin_turn_gain > 0.0:
+                        dot_in = ax_i * cos_psi + ay_i * sin_psi
+                        c_in = 0.5 * (dot_in + ca.sqrt(dot_in**2 + 1e-6))
+                        c_in_sq = ca.fmin(c_in**2, 0.9999)
+                        d_pin = cfg.wall_pin_turn_gain * R_min * (1.0 - ca.sqrt(1.0 - c_in_sq + 1e-6))
+                        d_margin_i = d_margin + d_pin
+                    else:
+                        d_margin_i = d_margin
+                    pen = ca.fmax(0.0, d_margin_i - d_clr) / d_margin_i
                     cushion += (cfg.w_wall / n_circles) * (pen**3)
             return cushion
 
@@ -543,6 +552,7 @@ class KinematicMPCC:
             self.opti.subject_to(self.X_b[3, end_idx] <= self.S_b_stop)
             cost += cfg.w_ics_lin * self.S_b_stop
 
+        self._cost_expr = cost
         self.opti.minimize(cost)
 
         # Hard dynamics & initial conditions
@@ -791,10 +801,12 @@ class KinematicMPCC:
                 "s_wall_max": 0.0,
                 "s_ics": 0.0,
                 "s_term_align": 0.0,
+                "cost": float("inf"),
                 "solve_ms": solve_ms,
                 **diag,
             }
 
+        cost_val = float(sol.value(self._cost_expr))
         self._prev_X = X_pred
         self._prev_U = U_opt
         self._prev_Theta = Theta_pred
@@ -814,6 +826,7 @@ class KinematicMPCC:
             "s_wall_max": s_wall_val,
             "s_ics": s_ics_val,
             "s_term_align": s_term_val,
+            "cost": cost_val,
             "solve_ms": solve_ms,
             **diag,
         }

@@ -98,6 +98,7 @@ class CarConfig:
     # Placeholders awaiting hardware/noise calibration once sensor noise & actuation latency are modeled
     wall_margin_base: float = 0.15             # [m] placeholder static localization noise (d_0)
     wall_margin_tau: float = 0.08              # [s] placeholder lateral reaction/slip time (tau_lat)
+    wall_pin_turn_gain: float = 0.5            # [-] gain on R_min*(1-cos(alpha)) heading-aware wall cushion (0 disables)
 
     # Anti-ICS contingency braking tail & failsafe parameters
     max_failsafe_steps: int = 2                # [steps] N_failsafe -> coasting/reaction step t_delay = N_failsafe * dt
@@ -127,13 +128,14 @@ class CarConfig:
     sfc_long_fwd_margin: float = 20.0          # [m] extra buffer beyond footprint + cushion + 1-tick travel
     sfc_max_long_back: float = 5.0             # [m] max backward expansion from seed
 
-    # Active Blind-Corner Perception (Virtual LOS Probe + Gentle Objective Reward)
+    # Active Blind-Corner Perception (Virtual LOS Probe + Programmatic Objective Reward)
     vis_probe_offset: float = 1.5              # [m] lateral offset for virtual LOS probes
     vis_probe_max_ahead: float = 35.0          # [m] max spline lookahead beyond frontier for LOS probe
+    vis_probe_lookahead_knot: int = 6          # [-] future horizon knot used as virtual LiDAR origin for peeking
     vis_shift_gamma: float = 0.5               # [-] conservatism scaling on linearized frontier gain
     vis_shift_k_safe: int = 2                  # [-] skip active-perception reward on immediate knots k = 1..k_safe
     vis_shift_max: float = 15.0                # [m] smooth saturation cap on visibility shift
-    w_vis: float = 0.5                         # [-] gentle visibility-gain reward weight on future knots (k > k_safe)
+    vis_progress_ratio: float = 0.20           # [-] value of revealing 1 m of unseen road vs. driving 1 m forward
 
     # 2D LiDAR sensor parameters (270 rays over 270 deg with per-ray phase jitter)
     lidar_n_rays: int = 270                    # [-] number of LiDAR rays per scan
@@ -278,6 +280,27 @@ class SimConfig(CarConfig, WorldConfig, VisualConfig):
     def w_term_align_lin(self) -> float:
         return self.term_align_slack_margin * self.total_horizon_knots * self.w_prog * self.max_speed
 
+    @property
+    def min_turn_radius(self) -> float:
+        """Minimum kinematic bicycle turning radius R_min = L / tan(delta_max)."""
+        return self.wheelbase / float(np.tan(self.max_steer))
+
+    @property
+    def w_vis(self) -> float:
+        """Programmatic visibility-gain weight scaled to horizon progress reward w_prog / (dt * N_vis)."""
+        n_vis = max(1, self.horizon - self.vis_shift_k_safe)
+        return self.vis_progress_ratio * self.w_prog / (self.dt * n_vis)
+
+    @property
+    def v_seed_min(self) -> float:
+        """Minimum SFC seed march speed ensuring horizon SFCs span max(2*station_ds, R_min)."""
+        return max(2.0 * self.sfc_station_ds, self.min_turn_radius) / (self.horizon * self.dt)
+
+    @property
+    def v_stall_thresh(self) -> float:
+        """Kinematic near-stop speed threshold (within 1 tick of a dead stop under safe braking)."""
+        return self.a_brake_safe * self.dt
+
 
 def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list[CarConfig]:
     """Builds a list of `CarConfig` instances for common A/B comparison presets."""
@@ -300,8 +323,8 @@ def make_comparison_cars(preset: str, base_car: CarConfig | None = None) -> list
             ("w_wall=5", {"w_wall": 5.0}),
         ],
         "vis": [
-            ("Vis Off", {"vis_shift_gamma": 0.0, "w_vis": 0.0}),
-            ("Vis On", {"vis_shift_gamma": 0.5, "w_vis": base.w_vis}),
+            ("Vis Off", {"vis_shift_gamma": 0.0, "vis_progress_ratio": 0.0}),
+            ("Vis On", {"vis_shift_gamma": 0.5, "vis_progress_ratio": base.vis_progress_ratio}),
         ],
         "cubic_cushion": [
             ("Enabled Cubic Cushion", {"w_wall": 40.0}),

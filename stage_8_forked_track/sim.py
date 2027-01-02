@@ -382,6 +382,16 @@ def _run_loop(
                 s_seed = theta_loc0 + np.cumsum(vt_shifted * cfg.dt)
                 _, dpos_s, _ = eval_uniform_cubic_bspline_2d(ctrl_pts, s_seed / cfg.bspline_ctrl_ds)
                 seed_headings = np.arctan2(dpos_s[1], dpos_s[0])
+                # Unstick SFC seeding: enforce minimum kinematic forward arc-length march into open FREE road
+                s_floor = theta_loc0 + np.arange(1, cfg.horizon + 1, dtype=np.float64) * cfg.v_seed_min * cfg.dt
+                stalled_mask = s_seed < s_floor
+                if np.any(stalled_mask):
+                    s_seed[stalled_mask] = s_floor[stalled_mask]
+                    pos_f, dpos_f, _ = eval_uniform_cubic_bspline_2d(
+                        ctrl_pts, s_seed[stalled_mask] / cfg.bspline_ctrl_ds
+                    )
+                    seed_xy[stalled_mask] = pos_f.T
+                    seed_headings[stalled_mask] = np.arctan2(dpos_f[1], dpos_f[0])
             elif fail_count >= 2:
                 # FAILSAFE_BRAKE: march seeds along the expected braking deceleration profile down to v = 0
                 v_curr = max(float(state[3]), 0.0)
@@ -480,8 +490,25 @@ def _run_loop(
                 theta_frontier = local_sp["s_start"] + theta_frontier_loc
 
             if hit_frontier:
+                probe_pose = None
+                probe_theta = None
+                if (
+                    last_valid_X is not None
+                    and last_valid_V_theta is not None
+                    and fail_count == 0
+                    and state[3] >= cfg.v_stall_thresh
+                ):
+                    k_p = min(max(0, int(cfg.vis_probe_lookahead_knot)), cfg.horizon)
+                    probe_pose = (
+                        float(last_valid_X[0, k_p]),
+                        float(last_valid_X[1, k_p]),
+                        float(last_valid_X[2, k_p]),
+                    )
+                    probe_theta = theta + float(np.sum(last_valid_V_theta[:k_p]) * cfg.dt)
                 g_vis = estimate_visibility_gradient(
-                    state[0], state[1], state[2], theta, theta_frontier, spline, occ_grid, cfg
+                    state[0], state[1], state[2], theta, theta_frontier, spline, occ_grid, cfg,
+                    probe_pose=probe_pose,
+                    probe_theta=probe_theta,
                 )
             else:
                 g_vis = np.zeros(2, dtype=np.float64)
@@ -520,6 +547,42 @@ def _run_loop(
                     sfc_b_Ay=sfc_b_Ay,
                     sfc_b_b=sfc_b_b,
                 )
+
+                # Save-and-compare stall retry: preserve warm-start backup, try one cold start if stalled
+                if sol["converged"]:
+                    d_visible_now = max(0.0, theta_frontier - theta)
+                    warm_prog = float(np.sum(sol["V_theta_pred"]) * cfg.dt)
+                    if (
+                        state[3] < cfg.v_stall_thresh
+                        and warm_prog < cfg.sfc_station_ds
+                        and d_visible_now > cfg.front_reach + cfg.sfc_station_ds
+                    ):
+                        saved_ws = mpc.get_warm_start()
+                        mpc.set_warm_start(None)
+                        cold_sol = mpc.solve(
+                            state,
+                            theta_loc0,
+                            a_prev,
+                            v_theta_prev,
+                            ctrl_pts,
+                            sfc_Ax,
+                            sfc_Ay,
+                            sfc_b,
+                            g_vis,
+                            sfc_b_Ax=sfc_b_Ax,
+                            sfc_b_Ay=sfc_b_Ay,
+                            sfc_b_b=sfc_b_b,
+                        )
+                        total_ms = sol["solve_ms"] + cold_sol["solve_ms"]
+                        if (
+                            cold_sol["converged"]
+                            and float(np.sum(cold_sol["V_theta_pred"]) * cfg.dt) > warm_prog + 0.5 * cfg.sfc_station_ds
+                            and cold_sol["s_wall_max"] <= sol["s_wall_max"] + 1e-2
+                        ):
+                            sol = dict(cold_sol)
+                        else:
+                            mpc.set_warm_start(saved_ws)
+                        sol["solve_ms"] = total_ms
 
             if sol["converged"]:
                 fail_count = 0
