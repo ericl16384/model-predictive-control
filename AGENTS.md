@@ -21,7 +21,7 @@
 - Follow all repository rules in `AGENTS.md`, including updating `README.md` before/after code edits and recording TODOs only under `## TODO` in `README.md` (never as inline `TODO` comments in code).
 - Open a pull request against `main` with a clear summary of changes, tests/checks run, and any open follow-ups.
 - **Manual verification commands in PR descriptions:** When creating a pull request, always include relevant, runnable terminal command(s) that let the reviewer manually verify the specific change or bug fix (for example, for an obstacle-stalling fix, include a command that starts the car slightly upstream of the affected obstacle so the reviewer can directly watch it pass).
-- Never merge the PR (not even fast-forward), never enable auto-merge, and never push to `main`.
+- Never merge the PR, never enable auto-merge, and never push to `main`.
 
 ### Local Agent Role (VS Code Local Review)
 - **Trust boundary:** Only run the local checkout/test workflow on branches pushed directly to `origin` (same-repo branches authored by `@ericl16384` or your own remote agent). **Never** use `git fetch origin pull/<N>/head` by default (a PR-number typo can pull an untrusted external fork), and **never** check out or run local commands/tests on an external fork PR (`isCrossRepository == true`). Review external fork PRs read-only first (checking especially for changes to `AGENTS.md`, `.agents/`, `.github/`, `.vscode/`, or scripts) and run their tests only in a disposable sandbox (GitHub Actions after manual approval, GitHub Codespaces, or an offline Docker container).
@@ -30,6 +30,6 @@
 3. **Track TODOs first:** Record any issues worth fixing and follow-up items in `README.md` under `## TODO` (never as inline `TODO` comments in code) and commit them on `<branch>`.
 4. **Plan, fix & test:** Make a focused plan to address the recorded TODOs, implement the scoped fixes and targeted automated tests, remove completed TODO bullets from `README.md` (keeping broader follow-ups open), and commit the changes on `<branch>`.
 5. **Verify & ask before merging:** Re-run the checks and tests to confirm everything passes, then present a concise summary and ask the user for explicit authorization before merging into `main` or pushing (do not merge or push unprompted).
-6. **Non-fast-forward merge on explicit authorization:** After explicit user approval, switch to `main` and merge with `git merge --no-ff <branch> -m "Merge PR #<N>: <short summary>"` (never fast-forward, never auto-merge) so every PR merge is a single, easily reversible commit (`git revert -m 1 <merge-sha>`). Only run `git push` (and delete the local `<branch>`) when explicitly authorized.
+6. **Merge on explicit authorization:** After explicit user approval, switch to `main` and merge `<branch>` (fast-forward merges are allowed via `git merge <branch>`; use `--no-ff` only when a merge commit is preferred; never auto-merge). Only run `git push` (and delete the local `<branch>`) when explicitly authorized.
 
 
